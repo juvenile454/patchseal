@@ -24,7 +24,7 @@
       }
     },
     "Phase2FailedError": {
-      "description": "ApplyError::Phase2Failed (format_error_with_rollback): the host WAS mutated; inspect `rollback`. The CLI only emits `succeeded` or `partial_failure` here.",
+      "description": "ApplyError::Phase2Failed (format_error_with_rollback): phase 2 failed (I/O error or live re-verification drift) and a rollback was attempted. The host may have been mutated; the failure can also occur before the first mutation (`restored_count: 0`). Inspect `rollback`. The CLI only emits `succeeded` or `partial_failure` here.",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "error", "rollback"],
@@ -40,7 +40,7 @@
       }
     },
     "CleanupFailedError": {
-      "description": "ApplyError::CleanupFailed (format_error_cleanup_failed): phase 2 completed (host may have been modified as planned); removing the transaction directory failed and may have removed part of its contents.",
+      "description": "ApplyError::CleanupFailed (format_error_cleanup_failed): phase 2 completed (host may have been modified as planned; this also applies to a plan with zero mutations); removing the transaction directory failed and may have removed part of its temporary or backup files. Inspect `txn_dir_to_inspect` manually.",
       "type": "object",
       "additionalProperties": false,
       "required": ["schema_version", "error", "phase2_completed", "txn_dir_to_inspect"],
@@ -72,11 +72,12 @@
         "restored_count": { "$ref": "#/$defs/Count" },
         "failed": {
           "type": "array",
+          "minItems": 1,
           "items": { "$ref": "#/$defs/RollbackFailure" }
         },
         "backup_dir_preserved": {
           "type": "string",
-          "description": "Preserved 0700 backup/transaction directory for manual recovery (lossy UTF-8 display of the host path)."
+          "description": "Remaining 0700 transaction directory named for manual inspection and recovery (lossy UTF-8 display of the host path). Not a guarantee that every backup file is still present: a failed cleanup after rollback can have removed part of its contents."
         }
       }
     },

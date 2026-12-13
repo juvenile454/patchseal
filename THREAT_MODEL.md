@@ -143,13 +143,16 @@ situations; the host state differs between them, so read `stderr` (or the JSON e
 retrying:
 
 1. **Pre-apply errors** (`Verdict::Error`, invalid arguments or control files, `--expect-plan`
-   mismatch, unknown `--approve` pin, base drift, phase-1 precondition failures): the host is
-   untouched.
-2. **Phase-2 I/O errors**: a mutation failed after earlier ones succeeded. The error reports the
-   rollback status (`succeeded`, or `partial_failure` with the kept backup directory and every
-   failed rollback step). After `partial_failure` the host may be partially changed.
-3. **`CleanupFailed`**: phase 2 completed and the host was modified as planned, but the transaction
-   directory could not be removed. The error names `txn_dir_to_inspect`; inspect it manually.
+   mismatch, unknown `--approve` pin, pre-apply base drift detected before any mutation, phase-1
+   precondition failures): the host is untouched.
+2. **`Phase2Failed`** (an I/O error, or live re-verification drift, during phase 2): the failure may
+   also occur before the first mutation (`restored_count: 0`). The error reports the rollback status
+   (`succeeded`, or `partial_failure` with the failed rollback steps and the named transaction/backup
+   directory, which a failed cleanup may have partially removed). After `partial_failure` the host may
+   be partially changed; inspect it and that directory manually.
+3. **`CleanupFailed`**: phase 2 completed (the host may have been modified as planned), but removing
+   the transaction directory failed and may have partially removed temporary or backup files. The
+   error names `txn_dir_to_inspect`; inspect it manually.
 4. **Post-mutation `stdout` write errors** after `apply` or `baseline --out` (for example a closed
    pipe): the writes already landed, and `stdout` may be empty or truncated. The CLI reports this
    once on `stderr` and never retries the broken stream; inspect `stderr` before re-running.

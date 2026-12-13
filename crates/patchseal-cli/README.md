@@ -13,10 +13,10 @@ cargo install --locked --path crates/patchseal-cli    # from a checkout of the r
 
 Binary size depends on the build profile. The repository's `[profile.release]` (`opt-level = "s"`,
 thin LTO, `codegen-units = 1`, `strip = true`) produces a stripped binary of about 2.15 MiB
-(2,257,184 bytes) on `x86_64-unknown-linux-gnu` (measured with `rustc 1.96.0`). The
+(2,257,488 bytes) on `x86_64-unknown-linux-gnu` (measured with `rustc 1.96.0`). The
 published crate does not carry that workspace profile, so `cargo install patchseal` builds with
 Cargo's default release profile, which is **not stripped** and gives a noticeably larger binary.
-The stripped binaries attached to GitHub releases are built from the repository profile.
+GitHub release archives, when published, are built from the repository profile.
 
 ## Commands
 
@@ -36,15 +36,20 @@ patchseal apply    (same inputs as check) [--expect-plan <hex64>] [--approve <he
 Exit `3` does **not** always mean "nothing was written". It covers four classes:
 
 1. **Pre-apply errors** (non-approvable verdict, bad input or control files, `--expect-plan`
-   mismatch, unknown `--approve` pin, drift, I/O failure before the first mutation): the host is
-   untouched.
-2. **Phase-2 I/O errors**: a mutation failed mid-apply. The error reports the rollback status,
-   `succeeded` or `partial_failure` (backup directory kept and named).
+   mismatch, unknown `--approve` pin, pre-apply base drift, I/O failure before the first mutation):
+   the host is untouched.
+2. **`Phase2Failed`**: an I/O error or live re-verification drift during phase 2. It may also fail
+   before the first mutation (`restored_count: 0`). The error reports the rollback status,
+   `succeeded` or `partial_failure`; on `partial_failure` the remaining transaction directory is
+   named for manual inspection and its backup files may have been partially cleaned up.
 3. **`CleanupFailed`**: phase 2 completed (the host may have been modified as planned) but removing
    the transaction directory failed (cleanup may have partially removed temporary or backup files);
    inspect the reported `txn_dir_to_inspect` manually before retrying.
 4. **`stdout` write errors after the mutation**, from `apply` or `baseline --out`: the writes already
    landed, and `stdout` may be empty or truncated. Inspect `stderr` before retrying.
+
+The host root identity `(st_dev, st_ino)` is sealed in memory inside the `ApplyPlan` and re-verified
+under the root lock; it is not hashed into `plan_sha256`.
 
 `stdout` carries only the structured report/summary; diagnostics go to `stderr`. JSON output
 (`--format json`) carries `"schema_version": 1` on every document, including the `apply` summary;

@@ -2484,38 +2484,42 @@ fn e2e_apply_summary_json_has_schema_version_1() {
 
 #[test]
 fn e2e_mixed_verdict_plan_exit_codes_match_check() {
-    // One SemanticReview op (exec bit on run.sh) plus hard-quarantined `.vscode` ops.
-    let fx = Fx::semantic();
+    // The SemanticReview op (`Makefile`, 'M' = 0x4D) sorts strictly BEFORE the Quarantine op
+    // (`package.json` adding `postinstall`, 'p' = 0x70): the semantic gate is reached first in
+    // plan order, yet the exit codes must still match `check` (worst verdict wins).
+    let fx = Fx::new();
+    let makefile_v1 = "build:\n\tcargo build\n";
+    let makefile_v2 = "build:\n\tcargo build\n\nfmt:\n\tcargo fmt\n";
+    for base in [&fx.host, &fx.sandbox] {
+        write(base, "Makefile", makefile_v1);
+    }
     let manifest = fx.baseline();
-    write(
-        &fx.sandbox,
-        ".vscode/tasks.json",
-        "{\"version\":\"2.0.0\"}\n",
-    );
+    write(&fx.sandbox, "Makefile", makefile_v2);
+    let pkg = "{\"name\":\"demo\",\"version\":\"1.0.0\",\"scripts\":{\"postinstall\":\"node setup.js\"}}\n";
+    write(&fx.sandbox, "package.json", pkg);
     let b = ["--baseline", s(&manifest)];
     let (check, report) = fx.check_json_with(&b);
     check.assert_code(2);
     assert_eq!(report["verdict"], "quarantine");
+    assert_eq!(report["exit_code"], 2);
     let ops = report["operations"].as_array().unwrap();
-    assert!(
-        ops.iter().any(|op| op["verdict"] == "semantic_review"),
-        "{report}"
-    );
-    let quarantined: Vec<String> = ops
-        .iter()
-        .filter(|op| op["verdict"] == "quarantine")
-        .map(|op| op["op_digest"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!quarantined.is_empty(), "{report}");
+    assert_eq!(ops.len(), 2, "{report}");
+    assert_eq!(ops[0]["rel_path"], "Makefile", "{report}");
+    assert_eq!(ops[0]["verdict"], "semantic_review", "{report}");
+    assert_eq!(ops[1]["rel_path"], "package.json", "{report}");
+    assert_eq!(ops[1]["verdict"], "quarantine", "{report}");
+    let quarantined = vec![ops[1]["op_digest"].as_str().unwrap().to_owned()];
     let plan = plan_of(&report);
-    let untouched =
-        |fx: &Fx| !fx.host.join(".vscode").exists() && mode_of(&fx.host, "run.sh") == 0o644;
+    let untouched = |fx: &Fx| {
+        !fx.host.join("package.json").exists() && read(&fx.host, "Makefile") == makefile_v1
+    };
 
-    // Unapproved apply exits exactly like check (2), regardless of op order.
+    // Unapproved apply exits exactly like check (2), although the semantic op comes first.
     let unapproved = fx.cmd("apply", &b);
     unapproved.assert_code(2);
     assert!(untouched(&fx));
-    // Pinning only the quarantined ops leaves the semantic op unapproved: exit 1.
+    // Pinning only the quarantined op leaves the semantic op unapproved: exit 1, even though
+    // the report's overall exit code is 2.
     let q_pins = approve_args(&quarantined);
     let only_q = fx.cmd("apply", &args_of(&[&b, &["--expect-plan", &plan], &q_pins]));
     only_q.assert_code(1);
@@ -2539,8 +2543,8 @@ fn e2e_mixed_verdict_plan_exit_codes_match_check() {
     );
     ok.assert_code(0);
     assert!(ok.stderr.is_empty(), "{}", ok.stderr);
-    assert!(fx.host.join(".vscode/tasks.json").is_file());
-    assert_eq!(mode_of(&fx.host, "run.sh"), 0o755);
+    assert_eq!(read(&fx.host, "package.json"), pkg);
+    assert_eq!(read(&fx.host, "Makefile"), makefile_v2);
 }
 
 #[test]

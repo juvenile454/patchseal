@@ -7,8 +7,8 @@
 agent changed, classifies every operation, and writes to the host automatically only when no
 operation touches a known silent-execution surface (and any change to a supported manifest or
 lockfile is positively proven benign). Everything else needs your explicit approval, pinned to the
-exact `plan_sha256` and per-operation `op_digest` (or granted by a host-owned `[[approved_pins]]`
-entry in `.patchseal.toml`). Known execution surfaces are escalated to `SemanticReview` or
+exact `plan_sha256`: per-operation `op_digest` pins, a plan-pinned `--approve-semantic` group approval
+for `SemanticReview` operations, or a host-owned `[[approved_pins]]` entry in `.patchseal.toml`. Known execution surfaces are escalated to `SemanticReview` or
 `Quarantine`. Malformed *input* (a broken tar, an invalid path, a bad policy, baseline or approval
 file) is a non-approvable `Error`; a supported project manifest that cannot be parsed is a
 `Quarantine`, never an `Allow`.
@@ -19,7 +19,10 @@ a folder in an editor, run `git`, start a shell or an agent, or run `npm install
 - **Deterministic.** No model, no network, no heuristic scoring. Same input, same verdict, same digests.
 - **Small and auditable.** Pure Rust, `#![forbid(unsafe_code)]`, no C toolchain, no `serde_derive`/`syn` in the active build graph. About 2.15 MiB for the checkout's stripped `[profile.release]` build ([measurement details](#reproducible-evaluation)); `cargo install` uses Cargo's default, unstripped release profile and produces a larger binary.
 - **Fail-closed.** Known execution surfaces are escalated, supported manifests are allowed only when proven benign (an unparseable one is quarantined), and malformed input is a non-approvable error. Files outside its documented rule set are not inspected for execution semantics (see [limits](#what-patchseal-does-not-protect-against)).
-- **Boring defaults.** Ordinary source, test, and docs edits pass with exit code `0`.
+- **Boring defaults.** Ordinary source, test, and docs edits pass with exit code `0` on the 140+
+  synthetic fixtures and on typical Rust/Python history. Projects with opaque `package.json` lifecycle
+  scripts (such as `"prepare": "npm run build"`) conservatively escalate to `SemanticReview` (see
+  [Reproducible evaluation](#reproducible-evaluation)).
 
 > [!NOTE]
 > Status: `0.1.0`, not yet released or published to crates.io. MSRV `1.88`, Rust edition 2024.
@@ -114,8 +117,9 @@ patchseal baseline --to . --out "$CTRL/baseline.json" --worktree
 
 # 4. ... let the agent work in ../myproject-agent ...
 
-# 5. Inspect the delta. Read-only; prints a verdict, a plan_sha256 and every flagged operation.
-patchseal check --from ../myproject-agent --to . --baseline "$CTRL/baseline.json" --worktree
+# 5. Inspect the delta. Read-only; prints a verdict, a plan_sha256 and every operation.
+#    `--format json` lists every path, including plain `Allow` writes, so this is "the plan you reviewed".
+patchseal check --from ../myproject-agent --to . --baseline "$CTRL/baseline.json" --worktree --format json
 
 # 6a. Verdict ALLOW (exit 0): apply, pinning the plan you just reviewed.
 patchseal apply --from ../myproject-agent --to . --baseline "$CTRL/baseline.json" --worktree \
@@ -210,7 +214,7 @@ directory, including the programmatic approval API), see
 | Exit | Verdict | Meaning | What `apply` needs |
 |---:|---|---|---|
 | `0` | `Allow` | Ordinary edits, or a semantic change that was *positively proven* benign | No policy approval. `--expect-plan` is optional (verified if you pass it). In two-way mode, modifying existing files additionally needs `--baseline`, or `--allow-two-way-overwrite --expect-plan <plan_sha256>` |
-| `1` | `SemanticReview` | Gray zone: mode-only change, new dependency, review-only files such as `Makefile`, parseable manifest edits that are not proven benign | Plan digest (`--expect-plan <plan_sha256>`, or `expect_plan_sha256` in `--approve-file`) **plus** `--approve-semantic` **or** `--approve <op_digest>` for each such operation; **or** a host `[[approved_pins]]` entry |
+| `1` | `SemanticReview` | Gray zone: mode-only change, new dependency, review-only files such as `Makefile`, opaque `package.json` lifecycle scripts (`PS-IND-OPAQUE-LIFECYCLE`), parseable manifest edits that are not proven benign | Plan digest (`--expect-plan <plan_sha256>`, or `expect_plan_sha256` in `--approve-file`) **plus** `--approve-semantic` **or** `--approve <op_digest>` for each such operation; **or** a host `[[approved_pins]]` entry |
 | `2` | `Quarantine` | Host-execution surface: `.git/**`, IDE tasks, CI workflows, shell/env files, agent instruction files, executable binaries, git/package-manager hooks; also an *unparseable* supported project manifest or build script | Plan digest **plus** `--approve <op_digest>` (or `approved_ops`/`pins` in `--approve-file`) for **each** quarantined operation; **or** a host `[[approved_pins]]` entry. `--approve-semantic` never approves `Quarantine` |
 | `3` | `Error` | Input, structure, or control-file errors: traversal and other invalid paths, symlinks, special files, limit violations, malformed archives (`TarFormat`), invalid `.patchseal.toml` (`PolicyParse`), baseline (`ManifestParse`) or `--approve-file`, invalid UTF-8 / NUL / UTF-16 BOM in an agent-instruction file, and other non-approvable operations. Also apply-time failures, see below | **Never approvable**, and no `ApplyPlan` is produced |
 
@@ -230,11 +234,13 @@ or an unknown key in `.patchseal.toml`, produces exit `3` (`Error`, not approvab
 (and the JSON error object with `--format json`) before you retry:
 
 1. **Pre-apply errors** (`Verdict::Error`, bad arguments or control files, `--expect-plan` mismatch,
-   unknown `--approve` pin, base drift, failed precondition checks, I/O errors before the first
-   mutation): the host is untouched.
-2. **Phase-2 I/O errors** during the mutation phase: the failure message reports the rollback
-   status, `succeeded` or `partial_failure`. After `partial_failure` the backup directory is kept
-   and is named in the report; inspect the host and that directory manually.
+   unknown `--approve` pin, pre-apply base drift, failed precondition checks, I/O errors before the
+   first mutation): the host is untouched.
+2. **`Phase2Failed`** (I/O errors, or live re-verification drift, during the mutation phase): it may
+   also fail before the first write (`restored_count: 0`). The failure message reports the rollback
+   status, `succeeded` or `partial_failure`. After `partial_failure` the remaining transaction
+   directory is named for manual inspection (backup files in it may have been partially cleaned up);
+   inspect the host and that directory manually.
 3. **`CleanupFailed`**: phase 2 completed (the host may have been modified as planned), but removing the
    transaction directory failed; cleanup may have partially removed temporary or backup files. The error
    reports `txn_dir_to_inspect`; inspect and remove it by hand. Do not blindly re-run `apply`.
@@ -283,16 +289,17 @@ with `rustc 1.96.0`; nothing is estimated.
 | Adversarial acceptance corpus: all 30 live cases (`#01`–`#30`) plus every `covered`/`partial` vector of the B01–B33 matrix | 66 tests pass | `cargo test -p patchseal-core --all-features --locked --test corpus_adversarial` |
 | **Synthetic** benign developer fixtures (at least 140): source edits, SemVer bumps, docs, assets, Unicode names, dotfiles, deletions; two-way, three-way, and GNU `tar` three-way modes; plus sharpness controls proving the gate was not loosened | 0 false positives on these hand-written fixtures (driven by 9 test functions) | `cargo test -p patchseal-core --all-features --locked --test corpus_benign` |
 | Deterministic barrier/TOCTOU and live-context regression tests for `apply` | 22 tests pass | `cargo test -p patchseal-core --all-features --locked --test apply_toctou` |
-| CLI: argument parsing, exit codes, stream contract (94 unit + 35 subprocess end-to-end) | 129 tests pass | `cargo test -p patchseal --locked` |
-| Whole workspace | 780 tests pass (552 core unit, 22 TOCTOU/apply, 66 adversarial, 9 benign test functions covering the 140+ fixtures, 2 doctests, 94 CLI unit, 35 CLI end-to-end) | `cargo test --workspace --all-features --locked` |
-| Release binary size | About 2.15 MiB (2,257,184 bytes) with the checkout's `[profile.release]` (`opt-level = "s"`, thin LTO, `codegen-units = 1`, `strip = true`), `x86_64-unknown-linux-gnu`, `rustc 1.96.0`. `cargo install patchseal` builds the published crate, which does not carry the workspace's `[profile.release]`, with Cargo's default (unstripped) release profile, so the installed binary is larger | `cargo build --release --locked -p patchseal && ls -l target/release/patchseal` |
+| CLI: argument parsing, exit codes, stream contract (95 unit + 35 subprocess end-to-end) | 130 tests pass | `cargo test -p patchseal --locked` |
+| Whole workspace | 781 tests pass (552 core unit, 22 TOCTOU/apply, 66 adversarial, 9 benign test functions covering the 140+ fixtures, 2 doctests, 95 CLI unit, 35 CLI end-to-end) | `cargo test --workspace --all-features --locked` |
+| Release binary size | About 2.15 MiB (2,257,488 bytes) with the checkout's `[profile.release]` (`opt-level = "s"`, thin LTO, `codegen-units = 1`, `strip = true`), `x86_64-unknown-linux-gnu`, `rustc 1.96.0`. `cargo install patchseal` builds the published crate, which does not carry the workspace's `[profile.release]`, with Cargo's default (unstripped) release profile, so the installed binary is larger | `cargo build --release --locked -p patchseal && ls -l target/release/patchseal` |
 
 The benign corpus is **synthetic**: hand-written fixtures that model ordinary developer changes. It
 shows the gate does not flag those patterns; "0 false positives" applies to those fixtures only.
 
 In an additional 75-commit replay across three independent public OSS repositories using
-`scripts/replay_oss_benign.sh --max-commits 25` (pinned commits: `BurntSushi/bstr` @ `cb7e1d4`,
-`pallets/click` @ `656c391`, `sindresorhus/ky` @ `1feef4d`), `patchseal` produced **0 errors**:
+`scripts/replay_oss_benign.sh --max-commits 25` (pinned commits: `BurntSushi/bstr` @ `cb7e1d40741ce6415233d1cd4e211c0cae179165`,
+`pallets/click` @ `656c391b60c93f2cb052967f7e9c66a8d678900d`, `sindresorhus/ky` @
+`1feef4d0774c3704a5bf1e36f3c9f4e10367b72a`), `patchseal` produced **0 Error verdicts (exit 3)**:
 
 - `BurntSushi/bstr` (Rust): **22/25 `Allow`**, 2 `SemanticReview` (dependency/feature and workspace
   path-dependency edits), 1 `Quarantine` (`.github/workflows`).
@@ -466,7 +473,7 @@ The workspace and the `patchseal` CLI are licensed under either of
 
 The `patchseal-core` library is licensed `(Apache-2.0 OR MIT) AND Unicode-3.0`: its generated
 path/Unicode tables (`path/unicode_tables.rs`) are derived from Unicode Character Database 18.0.0 data,
-whose terms are in `LICENSE-UNICODE`, shipped inside the `patchseal-core` package. Binary release
+whose terms are in [`crates/patchseal-core/LICENSE-UNICODE`](crates/patchseal-core/LICENSE-UNICODE), shipped inside the `patchseal-core` package. Binary release
 tarballs of the `patchseal` CLI bundle `THIRD_PARTY_NOTICES.txt` with the notices of the statically
 linked dependencies.
 

@@ -155,6 +155,23 @@ jobs:
           fi
           echo "RELEASE_LABEL=$label" >> "$GITHUB_ENV"
 
+      # `cargo build -p patchseal` only downloads crates needed for this build, but the
+      # notice generator's `cargo metadata --locked --offline` resolves the full lockfile
+      # including dev-dependencies (e.g. `tempfile`), and `cargo tree --target` also needs
+      # host-platform crates. Fetch both first, so a fresh CARGO_HOME on a cold runner
+      # contains every crate the generator's offline cargo calls need.
+      - name: cargo fetch (target and host crates, incl. dev-dependencies)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ -z "$host" ]; then
+            echo "::error::cannot determine the rustc host triple"
+            exit 1
+          fi
+          cargo fetch --locked --target "$TARGET" --target "$host"
+
       # Builder-local paths are remapped out of the binary. CARGO_ENCODED_RUSTFLAGS takes
       # precedence over every other Cargo rustflags source (RUSTFLAGS, build.rustflags,
       # target.<triple>.rustflags), so these flags are the complete rustflags set.
@@ -198,8 +215,8 @@ jobs:
           printf '%s\n' "$CARGO_ENCODED_RUSTFLAGS" | tr '\037' '\n'
           cargo build --release --locked --target "$TARGET" -p patchseal
 
-      # Notices are generated after the build, so every crate is already in CARGO_HOME
-      # for the generator's `--offline` cargo calls.
+      # Notices are generated after `cargo fetch` and the build, so every crate of the
+      # lockfile is already in CARGO_HOME for the generator's `--offline` cargo calls.
       - name: Stage tarball, notices and checksum
         env:
           TARGET: ${{ matrix.target }}
@@ -262,7 +279,12 @@ jobs:
           meta_prefixes = ("SCHILY.xattr.", "SCHILY.acl.", "SCHILY.fflags", "LIBARCHIVE.", "RHT.security.")
           errors, seen, root_seen = [], set(), False
           with tarfile.open(archive, "r:gz") as tf:
-              for member in tf.getmembers():
+              count = 0
+              while (member := tf.next()) is not None:
+                  count += 1
+                  if count > 64:
+                      errors.append("archive has more than 64 members")
+                      break
                   meta = sorted(k for k in member.pax_headers if k.startswith(meta_prefixes))
                   if meta:
                       errors.append(f"{member.name!r} carries metadata headers {meta}")

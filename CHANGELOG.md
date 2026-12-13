@@ -54,9 +54,11 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
   `build.rs` (structural token comparison via `proc-macro2`), and `pyproject.toml`, plus host-manifest
   indirection checks. Anything not positively proven benign escalates: a parseable but unproven edit is
   `SemanticReview` or `Quarantine`, and an unparseable supported manifest or build script is
-  `Quarantine` (exit `2`, approvable, never `Allow`). By contrast, malformed input or control data
-  (tar structure, paths, symlinks, limits, `.patchseal.toml`, baseline, `--approve-file`, invalid
-  UTF-8/NUL/UTF-16 BOM in agent-instruction files) is a non-approvable `Verdict::Error` (exit `3`).
+  `Quarantine` (exit `2`, approvable, never `Allow`). By contrast, malformed input or control data is non-approvable and
+  yields no `ApplyPlan`: the library returns `Err(GateError::TarFormat | PolicyParse | ManifestParse)`
+  before a `Report` exists (tar structure, `.patchseal.toml`, baseline), or the `Report` carries
+  `Verdict::Error` (paths, symlinks, limits, invalid UTF-8/NUL/UTF-16 BOM in agent-instruction files).
+  Both give CLI exit `3`.
 - **Sealed `ApplyPlan`** with domain-separated `plan_sha256` and per-operation `op_digest`; non-approvable
   operations or truncated findings force `Verdict::Error` and no plan. Approval matrix by verdict tier:
   `Allow` needs no approval; `SemanticReview` needs a plan digest plus `--approve-semantic` or
@@ -81,14 +83,14 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
 - **JSON schemas.** Every `--format json` document, including the `ApplySummary`, carries
   `"schema_version": 1`; JSON Schemas live in `docs/schemas/*.schema.json`.
 - **Library features** `dir-delta`, `tar`, `apply` (all default).
-- **Evaluation.** 780 tests: 552 core unit tests; 66 adversarial acceptance tests covering all 30 live
+- **Evaluation.** 781 tests: 552 core unit tests; 66 adversarial acceptance tests covering all 30 live
   corpus cases (`#01`–`#30`) and every `covered`/`partial` vector of the B01–B33 matrix; 9 benign tests
   driving at least 140 synthetic developer-workflow fixtures with 0 false positives on those fixtures
-  plus sharpness controls; 22 deterministic barrier/TOCTOU and live-context apply tests; 94 CLI unit
+  plus sharpness controls; 22 deterministic barrier/TOCTOU and live-context apply tests; 95 CLI unit
   tests, 35 CLI end-to-end tests, and 2 doctests. In an additional 75-commit replay across three public
   OSS repositories (`BurntSushi/bstr` 22/25 Allow, `pallets/click` 17/25 Allow, `sindresorhus/ky` 2/25
-  Allow with conservative `PS-IND-OPAQUE-LIFECYCLE` review escalations), `patchseal` produced 0 errors.
-  Release binary: about 2.15 MiB (2,257,184 bytes) with the checkout's
+  Allow with conservative `PS-IND-OPAQUE-LIFECYCLE` review escalations), `patchseal` produced 0 Error verdicts (exit 3).
+  Release binary: about 2.15 MiB (2,257,488 bytes) with the checkout's
   stripped `[profile.release]` on `x86_64-unknown-linux-gnu` with `rustc 1.96.0`; `cargo install`
   uses Cargo's default unstripped release profile and produces a larger binary.
 - Example `smolvm_tar_gate`: offline integration of the tar adapter, `evaluate`, and `apply` (clean,
@@ -101,8 +103,8 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
 - Replacing an existing file is not a kernel-atomic compare-and-swap, multi-file apply is not
   crash-atomic, and the root lock is advisory; an actively hostile same-privilege host process is out of scope.
 - Two-way syncs (no baseline) have no session drift protection; a baseline is strongly recommended.
-- `scripts/replay_oss_benign.sh` results on real repositories are not part of the evaluation above;
-  non-allow results from a replay require manual triage.
+- Non-allow results from `scripts/replay_oss_benign.sh` on real repositories are not automatically
+  false positives; they require manual triage.
 - Symlinks and gitlinks are never materialized on the host (always `Verdict::Error`).
 - FD-confined host operations are Unix-only; other platforms fail closed.
 - `B31` (OverlayFS internals) and `B15`–`B17`, `B19` (unified-diff vectors) are deferred; `B12`, `B18`,

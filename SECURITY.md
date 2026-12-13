@@ -15,7 +15,9 @@ Until `1.0`, fixes land on the latest `0.x` release line only.
 
 For deltas that come from a directory or a tar archive, `patchseal` aims to guarantee that a change
 which could cause **silent host-side code execution**, or that escapes the intended workspace, is
-never applied without an explicit approval, and that unprovable input is rejected outright:
+never applied without an explicit approval. Malformed input or control data is rejected as a
+non-approvable error; an unparseable or unproven project manifest escalates to `Quarantine` or
+`SemanticReview`, never `Allow`:
 
 - no path traversal, symlink, hardlink, special-file, or case/Unicode/NTFS-alias escape;
 - no silent creation, modification, or deletion of git, IDE, agent, shell/env, CI, hook, or
@@ -38,9 +40,12 @@ never applied without an explicit approval, and that unprovable input is rejecte
 - a plan seals the sync mode, scope, policy digest, consulted host manifests and every operation; the
   host root identity (`st_dev`, `st_ino`) is sealed in memory inside the `ApplyPlan` and re-verified
   under the root lock (it is not part of the hashed `plan_sha256`);
-- failures are classified by what failed: malformed *input or control data* (tar structure,
-  paths, symlinks, limits, `.patchseal.toml`, baseline, `--approve-file`, invalid UTF-8/NUL/UTF-16 BOM
-  in agent-instruction files) is `Verdict::Error`; an *unparseable supported project manifest or build
+- failures are classified by what failed. Malformed *input or control data* is a non-approvable error
+  that never yields an `ApplyPlan`, in one of two forms: the library returns
+  `Err(GateError::TarFormat | PolicyParse | ManifestParse)` before any `Report` exists (tar structure,
+  `.patchseal.toml`, baseline), or the `Report` carries `Verdict::Error` (paths, symlinks, limits,
+  invalid UTF-8/NUL/UTF-16 BOM in agent-instruction files). Both produce CLI exit `3` and are never
+  approvable. An *unparseable supported project manifest or build
   script* (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
   `pyproject.toml`) is `Quarantine` (approvable, never `Allow`); a parseable manifest edit that is not
   positively proven benign is `SemanticReview` or `Quarantine`, never `Allow`;

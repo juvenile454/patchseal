@@ -46,6 +46,7 @@ cargo test -p patchseal-core --no-default-features --features apply --locked
 
 # Docs must build without warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+RUSTDOCFLAGS="-D warnings" cargo doc -p patchseal-core --no-deps --no-default-features --locked
 
 # Generated Unicode tables must match official UCD 18.0.0 byte-for-byte
 python3 scripts/gen_unicode_tables.py --check                              # fetches the UCD files
@@ -150,7 +151,7 @@ Non-allow results from the replay are not automatically false positives; triage 
 ## Pull request checklist
 
 - [ ] `cargo fmt`, `cargo clippy -- -D warnings`, and the full test suite pass.
-- [ ] The four feature-isolation runs pass; rustdoc builds with `-D warnings`.
+- [ ] The four feature-isolation runs pass; rustdoc builds with `-D warnings` for both `--workspace --all-features` and `-p patchseal-core --no-default-features`.
 - [ ] `scripts/gen_unicode_tables.py --check` passes if you touched `path/` or the generator.
 - [ ] New or changed behaviour has a test (adversarial case, benign fixture, or unit test) that fails without the change.
 - [ ] No new `unsafe`, `unwrap`/`expect`/`panic` in library code, `serde_derive`, `syn`, or C dependencies.

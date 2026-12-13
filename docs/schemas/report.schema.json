@@ -51,6 +51,10 @@
   },
   "allOf": [
     {
+      "if": { "properties": { "findings_truncated": { "const": true } }, "required": ["findings_truncated"] },
+      "then": { "properties": { "verdict": { "const": "error" }, "exit_code": { "const": 3 } } }
+    },
+    {
       "if": { "properties": { "verdict": { "const": "allow" } }, "required": ["verdict"] },
       "then": { "properties": { "exit_code": { "const": 0 } } }
     },
@@ -70,6 +74,8 @@
   "$defs": {
     "Sha256Hex": {
       "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
       "pattern": "^[0-9a-f]{64}$"
     },
     "Verdict": {

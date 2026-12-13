@@ -84,8 +84,9 @@ pub fn format_error(message: &str, format: OutputFormat) -> String {
 ///
 /// Text output is the escaped `error:` line, followed (when the rollback only partially
 /// succeeded) by one `error:` line per unrestored action with its quoted, escaped `rel_path` and
-/// escaped reason, plus the quoted preserved backup directory. JSON output is a pretty-printed
-/// `{"schema_version": 1, "error": ..., "rollback": {...}}` object plus a newline.
+/// escaped reason, plus the quoted remaining transaction directory for manual inspection. JSON
+/// output is a pretty-printed `{"schema_version": 1, "error": ..., "rollback": {...}}` object
+/// plus a newline.
 #[must_use]
 pub fn format_error_with_rollback(
     message: &str,
@@ -116,7 +117,8 @@ pub fn format_error_with_rollback(
                 }
                 let _ = writeln!(
                     text,
-                    "error: backup preserved for manual recovery at {}",
+                    "error: remaining transaction directory for manual inspection at {} (backup \
+                     files may have been partially cleaned up)",
                     quote_for_display(&backup_dir_preserved.to_string_lossy())
                 );
             }
@@ -135,9 +137,10 @@ pub fn format_error_with_rollback(
 
 /// Formats a [`patchseal_core::ApplyError::CleanupFailed`] error according to `format`.
 ///
-/// Phase 2 completed (the host was modified as planned), but removing the private transaction
-/// directory failed; cleanup may already have removed part of its contents, so no complete
-/// backup is promised. Text output is the escaped `error:` line plus a line naming the quoted,
+/// Phase 2 completed (the host may have been modified as planned), but removing the private
+/// transaction directory failed; cleanup may already have removed part of its contents (temporary
+/// or backup files), so no complete backup is promised. Text output is the escaped `error:` line
+/// plus a line naming the quoted,
 /// escaped remaining transaction path to inspect manually. JSON output is a pretty-printed
 /// `{"schema_version": 1, "error": ..., "phase2_completed": true, "txn_dir_to_inspect": ...}`
 /// object plus a newline.
@@ -1265,7 +1268,8 @@ mod tests {
         );
         assert_eq!(
             lines[4],
-            "error: backup preserved for manual recovery at \"/host/.patchseal-tx\\u{202E}\""
+            "error: remaining transaction directory for manual inspection at \
+             \"/host/.patchseal-tx\\u{202E}\" (backup files may have been partially cleaned up)"
         );
         assert_eq!(lines.len(), 5);
         // Complete rollbacks add no detail lines.

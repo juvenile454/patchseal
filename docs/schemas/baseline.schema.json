@@ -19,6 +19,8 @@
     },
     "baseline_sha256": {
       "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
       "pattern": "^[0-9a-f]{64}$",
       "description": "SHA-256 of the manifest; reported as sync_mode.baseline_sha256 by later three-way checks."
     }

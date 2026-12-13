@@ -131,8 +131,11 @@ Without a baseline (`None`, `SyncMode::TwoWayNoBaseline`) there is no session dr
   to opt in;
 - purely new files and directories can still be created.
 
-Errors are classified by what failed: malformed input or control data (tar structure, paths,
-symlinks, limits, policy, baseline) is `Verdict::Error`; an unparseable supported project manifest or
+Errors are classified by what failed. Malformed input or control data is never approvable and never
+yields an `ApplyPlan`, in one of two forms: the library returns
+`Err(GateError::TarFormat | PolicyParse | ManifestParse)` before a `Report` exists (tar structure,
+policy, baseline), or the `Report` carries `Verdict::Error` (path, symlink or limit violations,
+invalid UTF-8/NUL/UTF-16 BOM in agent-instruction files). An unparseable supported project manifest or
 build script (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
 `pyproject.toml`) is `Verdict::Quarantine`, which is approvable but never `Allow`.
 

@@ -42,7 +42,8 @@ const SPECIAL_MODE_BITS: u32 = 0o7000;
 pub struct DirDeltaOptions {
     /// Host-defined transfer scope (identical across baseline, delta, and apply).
     pub scope: TransferScope,
-    /// Emit `DeltaOp::Delete` for paths present in baseline/host and missing from sandbox.
+    /// Emit `DeltaOp::Delete` for paths present in the baseline within the scope and missing
+    /// from the sandbox.
     ///
     /// When `true`, a complete [`BaselineManifest`] is required (fail-closed otherwise).
     pub detect_deletes: bool,

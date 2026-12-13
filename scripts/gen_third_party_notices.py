@@ -26,6 +26,13 @@ Inventory:
       first-party licenses, the embedded Unicode Character Database 18.0.0 tables, the
       Rust standard library and, for `*-linux-musl` targets, the statically linked musl
       libc bundled with the Rust `rust-std` component.
+    * The musl notice must contain the verbatim musl v1.2.5 `COPYRIGHT` file, whose SHA-256
+      is pinned below; installed toolchain license files (`share/doc/rust/licenses/
+      Apache-2.0.txt`, `MIT.txt`, `share/doc/rust/COPYRIGHT-library.html`) are read and
+      their license headers validated.
+
+Verify mode streams the archive (at most 64 members, notices file at most 10 MiB, nothing
+written to disk) and prints a bounded diff window around the first difference.
 
 The output never contains builder-local filesystem paths (home directory, Cargo home,
 repository root); this is asserted before writing and again in verify mode.
@@ -38,6 +45,8 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
+import itertools
 import json
 import os
 import re
@@ -48,6 +57,7 @@ import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Sequence
 
 NOTICES_NAME = "THIRD_PARTY_NOTICES.txt"
 BINARY_PACKAGE = "patchseal"
@@ -59,6 +69,61 @@ FIRST_PARTY_LICENSE_FILES = ("LICENSE-APACHE", "LICENSE-MIT")
 LICENSE_FILE_PREFIXES = ("license", "copying", "copyright", "notice", "unlicense")
 MAX_ARCHIVE_MEMBER_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024
+# A release archive holds one directory plus 6 files; anything far beyond that is hostile.
+MAX_ARCHIVE_MEMBERS = 64
+# Upper bound for THIRD_PARTY_NOTICES.txt (and toolchain license files) read into memory.
+MAX_NOTICE_BYTES = 10 * 1024 * 1024
+# Bounded mismatch report in verify mode: context lines around the first difference and the
+# maximum number of unified-diff lines printed.
+DIFF_CONTEXT_LINES = 5
+MAX_DIFF_LINES = 25
+
+# The musl notice file must contain this heading, an underline of `-` and a blank line,
+# followed by the verbatim musl v1.2.5 `COPYRIGHT` file
+# (https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5, 193 lines). Its SHA-256 is
+# pinned, so a truncated or edited copy fails closed in generate and verify mode.
+MUSL_COPYRIGHT_HEADING = "musl libc COPYRIGHT (v1.2.5)"
+MUSL_COPYRIGHT_V1_2_5_SHA256 = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+MUSL_REQUIRED_CLAUSES = (
+    "musl as a whole is licensed under the following standard MIT license:",
+    "Copyright © 2005-2020 Rich Felker, et al.",
+    "Permission is hereby granted, free of charge, to any person obtaining",
+    "The above copyright notice and this permission notice shall be\n"
+    "included in all copies or substantial portions of the Software.",
+    "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,",
+    "IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY",
+)
+
+# Toolchain files (relative to the Rust sysroot) that are validated when installed:
+# (relative path, description written into the notices, required markers).
+TOOLCHAIN_LICENSE_FILES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "share/doc/rust/licenses/Apache-2.0.txt",
+        "Apache License 2.0 text",
+        (
+            "Apache License",
+            "Version 2.0, January 2004",
+            "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+        ),
+    ),
+    (
+        "share/doc/rust/licenses/MIT.txt",
+        "MIT license text",
+        (
+            "MIT License",
+            "Permission is hereby granted, free of charge",
+            "THE SOFTWARE IS PROVIDED \"AS IS\"",
+        ),
+    ),
+    (
+        "share/doc/rust/COPYRIGHT-library.html",
+        "standard library copyright notices",
+        (
+            "Copyright notices for The Rust Standard Library",
+            "Out-of-tree dependencies",
+        ),
+    ),
+)
 
 # Expected SPDX expressions of the first-party workspace crates (decision E3-A).
 EXPECTED_WORKSPACE_SPDX = {
@@ -401,6 +466,79 @@ def first_party_licenses(ctx: Context, workspace: dict[str, dict]) -> list[tuple
     return texts
 
 
+def musl_copyright_body(text: str, what: str) -> str:
+    """Return the musl `COPYRIGHT` body that follows the pinned heading in `text`.
+
+    The heading, its `-` underline and one blank line must occur exactly once; everything
+    after them is the body.
+    """
+    marker = f"{MUSL_COPYRIGHT_HEADING}\n{'-' * len(MUSL_COPYRIGHT_HEADING)}\n\n"
+    if text.count(marker) != 1 or not (text.startswith(marker) or f"\n{marker}" in text):
+        raise NoticeError(f"{what}: expected exactly one {MUSL_COPYRIGHT_HEADING!r} heading")
+    return text.split(marker, 1)[1]
+
+
+def validate_musl_body(body: str, what: str) -> None:
+    """Fail closed unless `body` is the complete, verbatim musl v1.2.5 `COPYRIGHT` file."""
+    missing = [clause.split("\n")[0] for clause in MUSL_REQUIRED_CLAUSES if clause not in body]
+    if missing:
+        raise NoticeError(f"{what}: musl COPYRIGHT is incomplete (missing: {missing[0]!r})")
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if digest != MUSL_COPYRIGHT_V1_2_5_SHA256:
+        raise NoticeError(
+            f"{what}: musl COPYRIGHT body SHA-256 {digest} does not match the pinned musl v1.2.5 "
+            f"COPYRIGHT ({MUSL_COPYRIGHT_V1_2_5_SHA256})"
+        )
+
+
+def read_musl_notice(path: Path) -> str:
+    """Read the musl notice file and verify its pinned musl v1.2.5 `COPYRIGHT` body."""
+    text = read_text(path, "musl notice file")
+    validate_musl_body(musl_copyright_body(text, "musl notice file"), "musl notice file")
+    return text
+
+
+def read_bounded_text(path: Path, what: str) -> str:
+    """Read a UTF-8 file of at most MAX_NOTICE_BYTES; fail closed if larger, empty or invalid."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_NOTICE_BYTES + 1)
+    except OSError as exc:
+        raise NoticeError(f"cannot read {what}: {exc.strerror}") from exc
+    if len(raw) > MAX_NOTICE_BYTES:
+        raise NoticeError(f"{what} exceeds {MAX_NOTICE_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise NoticeError(f"{what} is not valid UTF-8") from exc
+    if not text.strip():
+        raise NoticeError(f"{what} is empty")
+    return text
+
+
+def toolchain_license_status(ctx: Context) -> list[tuple[str, str]]:
+    """Validate installed toolchain license files; return `(relative path, status)` rows.
+
+    Installed files are read and must be non-empty UTF-8 containing the expected license
+    headers (malformed files fail closed). Files missing from the toolchain are reported as
+    not verified.
+    """
+    rows: list[tuple[str, str]] = []
+    for rel, description, markers in TOOLCHAIN_LICENSE_FILES:
+        path = ctx.sysroot.joinpath(*rel.split("/"))
+        if not path.exists():
+            rows.append((rel, "not installed in this toolchain; not verified"))
+            continue
+        if not path.is_file():
+            raise NoticeError(f"toolchain file {rel} is not a regular file")
+        text = read_bounded_text(path, f"toolchain file {rel}")
+        missing = [m for m in markers if m not in text]
+        if missing:
+            raise NoticeError(f"toolchain file {rel} lacks the expected header {missing[0]!r}")
+        rows.append((rel, f"verified (non-empty, {description})"))
+    return rows
+
+
 # --------------------------------------------------------------------------- render
 
 
@@ -410,7 +548,8 @@ def render(ctx: Context) -> bytes:
     unicode_license = extract_unicode_license(ctx.repo_root)
     first_party = first_party_licenses(ctx, workspace)
     is_musl = ctx.target.endswith("-linux-musl")
-    musl_notice = read_text(ctx.musl_notice_file, "musl notice file") if is_musl else None
+    musl_notice = read_musl_notice(ctx.musl_notice_file) if is_musl else None
+    toolchain_rows = toolchain_license_status(ctx)
     version = workspace[BINARY_PACKAGE]["version"]
 
     out: list[str] = []
@@ -457,6 +596,8 @@ def render(ctx: Context) -> bytes:
     )
 
     out.append(section("3. Rust standard library (core, alloc, std)"))
+    width = max(len(rel) for rel, _ in toolchain_rows)
+    toolchain_lines = "".join(f"  {rel:<{width}}  {status}\n" for rel, status in toolchain_rows)
     out.append(
         f"Built with:  {ctx.rustc_version}\n"
         "SPDX:        Apache-2.0 OR MIT\n"
@@ -465,13 +606,21 @@ def render(ctx: Context) -> bytes:
         "The Rust standard library bundled with the Rust toolchain above is compiled\n"
         "into the binary. It is licensed under the Apache License, Version 2.0 or the\n"
         "MIT license, at your option; both license texts are reproduced in section 1.\n"
-        "Copyright notices for the standard library and its out-of-tree dependencies\n"
-        "are distributed with the toolchain (share/doc/rust/COPYRIGHT-library.html)\n"
-        "and at https://github.com/rust-lang/rust/blob/master/COPYRIGHT.\n\n"
+        "\n"
+        "Toolchain license files checked at generation time (paths relative to the\n"
+        "Rust sysroot; installed files were read and must be non-empty and contain the\n"
+        "expected license headers):\n"
+        f"{toolchain_lines}"
+        "\n"
+        "The third-party notices of the standard library's own transitive (out-of-tree)\n"
+        "dependencies are NOT reproduced in this file. They are distributed with the\n"
+        "toolchain in share/doc/rust/COPYRIGHT-library.html and are also available at\n"
+        "https://github.com/rust-lang/rust/blob/master/COPYRIGHT.\n\n"
     )
 
     if is_musl:
-        assert musl_notice is not None
+        if musl_notice is None:
+            raise NoticeError("internal error: musl notice not loaded for a musl target")
         out.append(section("4. Bundled C runtime: musl libc"))
         out.append(
             f"Target:      {ctx.target}\n"
@@ -531,6 +680,19 @@ def crate_section(text: str, name: str) -> str:
     return match.group(1) if match else ""
 
 
+def musl_section_body(text: str) -> str:
+    """Return the musl `COPYRIGHT` body embedded in section 4 of a notices document."""
+    heading = section("4. Bundled C runtime: musl libc")
+    start = text.find(heading)
+    end = text.find(f"{SEPARATOR}\n5. Third-party Cargo crates", start)
+    if start < 0 or end < 0:
+        raise NoticeError("musl libc section not found")
+    block = text[start:end]
+    if not block.endswith("\n\n"):
+        raise NoticeError("musl libc section is malformed")
+    return musl_copyright_body(block[:-1], "musl libc section")
+
+
 def sanity_check(data: bytes, ctx: Context) -> None:
     """Structural assertions on a notices document; raises NoticeError on failure."""
     if not data.strip():
@@ -547,6 +709,11 @@ def sanity_check(data: bytes, ctx: Context) -> None:
     has_musl = section("4. Bundled C runtime: musl libc") in text and "Rich Felker" in text
     if has_musl != ctx.target.endswith("-linux-musl"):
         problems.append("musl libc section present/absent does not match the target")
+    if ctx.target.endswith("-linux-musl"):
+        try:
+            validate_musl_body(musl_section_body(text), "musl libc section")
+        except NoticeError as exc:
+            problems.append(str(exc))
     if f"Target:                 {ctx.target}\n" not in text:
         problems.append("header target does not match --target")
     for marker in forbidden_markers(ctx):
@@ -569,82 +736,146 @@ def safe_member_parts(name: str) -> tuple[str, ...]:
     return parts
 
 
-def extract_notices(archive: Path, workdir: Path) -> bytes:
-    """Safely extract `archive` into `workdir` and return `<top>/THIRD_PARTY_NOTICES.txt`."""
+def read_notices_member(tar: tarfile.TarFile, member: tarfile.TarInfo) -> bytes:
+    """Read a THIRD_PARTY_NOTICES.txt member with a hard size bound.
+
+    The header size is checked before reading, and at most MAX_NOTICE_BYTES + 1 bytes are
+    read, so a lying header can never exhaust memory.
+    """
+    if member.size > MAX_NOTICE_BYTES:
+        raise NoticeError(f"{member.name!r} exceeds {MAX_NOTICE_BYTES} bytes ({member.size})")
+    src = tar.extractfile(member)
+    if src is None:
+        raise NoticeError(f"cannot read archive member: {member.name!r}")
+    with src:
+        data = src.read(MAX_NOTICE_BYTES + 1)
+    if len(data) > MAX_NOTICE_BYTES or len(data) != member.size:
+        raise NoticeError(f"{member.name!r} size does not match its tar header")
+    return data
+
+
+def extract_notices(archive: Path) -> bytes:
+    """Stream-validate `archive` and return the bytes of `<top>/THIRD_PARTY_NOTICES.txt`.
+
+    Members are read one header at a time (never `getmembers()`), at most
+    MAX_ARCHIVE_MEMBERS of them; only the notices file is read into memory, and nothing is
+    written to disk.
+    """
     try:
         tar = tarfile.open(archive, mode="r:gz")
-    except (OSError, tarfile.TarError) as exc:
+    except (OSError, EOFError, tarfile.TarError) as exc:
         raise NoticeError(f"cannot open archive as tar.gz: {exc}") from exc
     seen: set[tuple[str, ...]] = set()
+    files: set[tuple[str, ...]] = set()
     tops: set[str] = set()
+    notices: dict[str, bytes] = {}
     total = 0
+    count = 0
     with tar:
-        for member in tar.getmembers():
-            parts = safe_member_parts(member.name)
-            if not parts:
-                if not member.isdir():
-                    raise NoticeError(f"invalid archive root member: {member.name!r}")
-                continue
-            if parts in seen:
-                raise NoticeError(f"duplicate archive member: {member.name!r}")
-            seen.add(parts)
-            tops.add(parts[0])
-            dest = workdir.joinpath(*parts)
-            if member.isdir():
-                dest.mkdir(parents=True, exist_ok=True)
-            elif member.isreg():
-                if member.size > MAX_ARCHIVE_MEMBER_BYTES:
+        try:
+            while (member := tar.next()) is not None:
+                count += 1
+                if count > MAX_ARCHIVE_MEMBERS:
+                    raise NoticeError(f"archive has more than {MAX_ARCHIVE_MEMBERS} members")
+                parts = safe_member_parts(member.name)
+                if not parts:
+                    if not member.isdir():
+                        raise NoticeError(f"invalid archive root member: {member.name!r}")
+                    continue
+                if parts in seen:
+                    raise NoticeError(f"duplicate archive member: {member.name!r}")
+                seen.add(parts)
+                tops.add(parts[0])
+                if member.isdir():
+                    continue
+                if not member.isreg():
+                    raise NoticeError(
+                        f"archive member is not a regular file or directory: {member.name!r}"
+                    )
+                if member.size < 0 or member.size > MAX_ARCHIVE_MEMBER_BYTES:
                     raise NoticeError(f"archive member too large: {member.name!r}")
                 total += member.size
                 if total > MAX_ARCHIVE_TOTAL_BYTES:
                     raise NoticeError("archive content too large")
-                src = tar.extractfile(member)
-                if src is None:
-                    raise NoticeError(f"cannot read archive member: {member.name!r}")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with src, open(dest, "xb") as fh:
-                    shutil.copyfileobj(src, fh)
-            else:
-                raise NoticeError(f"archive member is not a regular file or directory: {member.name!r}")
+                files.add(parts)
+                if len(parts) == 2 and parts[1] == NOTICES_NAME:
+                    notices[parts[0]] = read_notices_member(tar, member)
+        except (OSError, EOFError, tarfile.TarError) as exc:
+            raise NoticeError(f"cannot read archive: {exc}") from exc
     if len(tops) != 1:
         raise NoticeError(f"archive must contain exactly one top-level directory (found {len(tops)})")
     top = next(iter(tops))
-    if (top,) in seen and not (workdir / top).is_dir():
+    for parts in seen:
+        if any(parts[:i] in files for i in range(1, len(parts))):
+            raise NoticeError(f"archive member {'/'.join(parts)!r} lies below a regular file")
+    if (top,) in files:
         raise NoticeError("archive top-level entry is not a directory")
-    notices = workdir / top / NOTICES_NAME
-    if (top, NOTICES_NAME) not in seen or not notices.is_file() or notices.is_symlink():
+    if top not in notices:
         raise NoticeError(f"archive does not contain {top}/{NOTICES_NAME}")
-    return notices.read_bytes()
+    return notices[top]
+
+
+def first_difference(actual: Sequence[object], expected: Sequence[object]) -> int:
+    """Index of the first differing element (O(N)); the shorter length if one is a prefix."""
+    for index, (a, b) in enumerate(zip(actual, expected)):
+        if a != b:
+            return index
+    return min(len(actual), len(expected))
+
+
+def shift_hunk_header(line: str, offset: int) -> str:
+    """Shift the line numbers of a unified-diff `@@` header by `offset`."""
+    def shift(match: re.Match[str]) -> str:
+        start = int(match.group(2))
+        return f"{match.group(1)}{start + offset if start else offset}"
+
+    if not line.startswith("@@"):
+        return line
+    return re.sub(r"([-+])(\d+)", shift, line, count=2)
 
 
 def diff_summary(actual: bytes, expected: bytes) -> str:
-    """Describe where two notice documents differ."""
-    offset = next(
-        (i for i, (a, b) in enumerate(zip(actual, expected)) if a != b), min(len(actual), len(expected))
-    )
-    line = expected[:offset].count(b"\n") + 1
+    """Describe where two notice documents differ, with a small bounded diff window.
+
+    Only DIFF_CONTEXT_LINES lines around the first differing line are passed to difflib,
+    and at most MAX_DIFF_LINES diff lines are shown, independent of the document size.
+    """
+    actual_lines = actual.split(b"\n")
+    expected_lines = expected.split(b"\n")
+    index = first_difference(actual_lines, expected_lines)
+    offset = sum(len(line) + 1 for line in expected_lines[:index])
+    a_line = actual_lines[index] if index < len(actual_lines) else b""
+    e_line = expected_lines[index] if index < len(expected_lines) else b""
+    offset += first_difference(a_line, e_line)
     head = (
         f"archive {len(actual)} bytes, expected {len(expected)} bytes; "
-        f"first difference at byte {offset} (line {line})"
+        f"first difference at byte {offset} (line {index + 1})"
     )
-    diff = list(
-        difflib.unified_diff(
-            expected.decode("utf-8", "replace").splitlines(),
-            actual.decode("utf-8", "replace").splitlines(),
-            fromfile="expected",
-            tofile="archive",
-            lineterm="",
-            n=1,
-        )
+    lo = max(0, index - DIFF_CONTEXT_LINES)
+    hi = index + DIFF_CONTEXT_LINES + 1
+
+    def window(lines: list[bytes]) -> list[str]:
+        return [line.decode("utf-8", "replace") for line in lines[lo:hi]]
+
+    diff = difflib.unified_diff(
+        window(expected_lines),
+        window(actual_lines),
+        fromfile="expected",
+        tofile="archive",
+        lineterm="",
+        n=DIFF_CONTEXT_LINES,
     )
-    shown = "\n".join(diff[:40]) + ("\n[... diff truncated ...]" if len(diff) > 40 else "")
-    return f"{head}\n{shown}"
+    shown = [shift_hunk_header(line, lo) for line in itertools.islice(diff, MAX_DIFF_LINES + 1)]
+    truncated = len(shown) > MAX_DIFF_LINES
+    text = "\n".join(shown[:MAX_DIFF_LINES])
+    if truncated:
+        text += f"\n[... diff truncated after {MAX_DIFF_LINES} lines ...]"
+    return f"{head}\n{text}"
 
 
 def verify_archive(ctx: Context, archive: Path) -> None:
     """Verify the archive's notices byte-for-byte against regenerated notices."""
-    with tempfile.TemporaryDirectory(prefix="patchseal-notices-") as tmp:
-        actual = extract_notices(archive, Path(tmp))
+    actual = extract_notices(archive)
     try:
         sanity_check(actual, ctx)
     except UnicodeDecodeError as exc:
@@ -660,10 +891,9 @@ def verify_archive(ctx: Context, archive: Path) -> None:
 
 def warn_missing_toolchain_files(ctx: Context) -> None:
     """Report (stderr only) toolchain files that are expected but not installed locally."""
-    docs = ctx.sysroot / "share" / "doc" / "rust" / "licenses"
-    for name in ("Apache-2.0.txt", "MIT.txt"):
-        if not (docs / name).is_file():
-            print(f"note: toolchain license file share/doc/rust/licenses/{name} not installed",
+    for rel, _, _ in TOOLCHAIN_LICENSE_FILES:
+        if not ctx.sysroot.joinpath(*rel.split("/")).is_file():
+            print(f"note: toolchain file {rel} not installed (recorded as not verified)",
                   file=sys.stderr)
     if ctx.target.endswith("-linux-musl"):
         crt = ctx.sysroot / "lib" / "rustlib" / ctx.target / "lib" / "self-contained" / "libc.a"

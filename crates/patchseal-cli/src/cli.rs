@@ -108,7 +108,7 @@ OPTIONS:
         --to <host-dir>        Trusted host workspace
         --baseline <file>      Trusted baseline manifest (enables three-way sync)
         --policy <file>        Trusted host policy file (default: <host-dir>/.patchseal.toml)
-        --prune-missing        Treat paths missing from the input as deletions (needs --baseline)
+        --prune-missing        Treat baseline entries missing from the input as deletions (needs --baseline)
         --worktree             Treat a top-level 'gitdir: ' .git file as a worktree boundary
         --include-gitignored   Include build/dependency directories in the transfer scope
         --format <text|json>   Output format (default: text)
@@ -126,7 +126,7 @@ OPTIONS:
         --to <host-dir>        Trusted host workspace
         --baseline <file>      Trusted baseline manifest (enables three-way sync)
         --policy <file>        Trusted host policy file (default: <host-dir>/.patchseal.toml)
-        --prune-missing        Treat paths missing from the input as deletions (needs --baseline)
+        --prune-missing        Treat baseline entries missing from the input as deletions (needs --baseline)
         --worktree             Treat a top-level 'gitdir: ' .git file as a worktree boundary
         --include-gitignored   Include build/dependency directories in the transfer scope
         --expect-plan <hex64>  Pin the plan_sha256 reported by a prior 'check'
@@ -1178,14 +1178,23 @@ fn run_apply(args: &ScanArgs, streams: &mut Streams) -> Res<u8> {
             return Ok(EXIT_ERROR);
         }
     };
+    let warn_two_way = two_way_overwrite_warn(args, plan);
     let root = match ApplyRoot::open(&args.to) {
         Ok(root) => root,
-        Err(err) => return apply_failure(&err, &report, args.format, streams),
+        Err(err) => return apply_failure(&err, &report, args.format, warn_two_way, streams),
     };
     match apply(&root, plan, &approvals, args.dry_run) {
         Ok(summary) => Ok(apply_success(args, plan, &summary, streams)),
-        Err(err) => apply_failure(&err, &report, args.format, streams),
+        Err(err) => apply_failure(&err, &report, args.format, warn_two_way, streams),
     }
+}
+
+/// Whether a completed phase 2 of `plan` must print [`TWO_WAY_OVERWRITE_WARNING`]: a real
+/// (non-dry-run) apply without a baseline that mutates existing host files.
+fn two_way_overwrite_warn(args: &ScanArgs, plan: &ApplyPlan) -> bool {
+    !args.dry_run
+        && plan.sync_mode() == SyncMode::TwoWayNoBaseline
+        && plan.has_existing_target_mutations()
 }
 
 /// Reports a successful [`apply()`] (real or dry run) and returns the exit code.
@@ -1201,10 +1210,7 @@ fn apply_success(
     summary: &ApplySummary,
     streams: &mut Streams,
 ) -> u8 {
-    if !args.dry_run
-        && plan.sync_mode() == SyncMode::TwoWayNoBaseline
-        && plan.has_existing_target_mutations()
-    {
+    if two_way_overwrite_warn(args, plan) {
         streams.warn(TWO_WAY_OVERWRITE_WARNING);
     }
     let written = format_apply_summary(summary, args.format)
@@ -1241,13 +1247,16 @@ fn apply_success(
 /// the copy-pasteable `--expect-plan` / `--approve` flags (it is shown, quoted and escaped, in
 /// the report on `stdout`). Phase-2 failures additionally list every rollback failure and the
 /// preserved backup directory (text on `stderr`, structured `rollback` object in JSON mode).
-/// [`ApplyError::CleanupFailed`] means Phase 2 completed (the host was modified as planned) and
-/// names the remaining transaction directory to inspect. For both, a failing JSON write to
-/// `stdout` is reported once on `stderr` and never retried.
+/// [`ApplyError::CleanupFailed`] means Phase 2 completed (the host may have been modified as
+/// planned; cleanup may have partially removed temporary or backup files) and names the
+/// remaining transaction directory to inspect; with `two_way_overwrite_warn` it is preceded by
+/// the two-way overwrite warning, exactly like a successful real apply. For both, a failing
+/// JSON write to `stdout` is reported once on `stderr` and never retried.
 fn apply_failure(
     err: &ApplyError,
     report: &Report,
     format: OutputFormat,
+    two_way_overwrite_warn: bool,
     streams: &mut Streams,
 ) -> Res<u8> {
     let plan_hex = encode_hex(&report.plan_sha256);
@@ -1289,6 +1298,10 @@ fn apply_failure(
             Ok(EXIT_ERROR)
         }
         ApplyError::CleanupFailed { backup_dir, .. } => {
+            // Phase 2 completed here too, so the overwrite warning applies as on success.
+            if two_way_overwrite_warn {
+                streams.warn(TWO_WAY_OVERWRITE_WARNING);
+            }
             let message = err.to_string();
             let _ = streams.err.write_all(
                 format_error_cleanup_failed(&message, backup_dir, OutputFormat::Text).as_bytes(),
@@ -2759,7 +2772,7 @@ mod tests {
                     out: &mut out,
                     err: &mut err_buf,
                 };
-                apply_failure(&err, &report, format, &mut streams).unwrap()
+                apply_failure(&err, &report, format, false, &mut streams).unwrap()
             };
             assert_eq!(code, 3);
             let stderr = String::from_utf8(err_buf).unwrap();
@@ -2772,7 +2785,8 @@ mod tests {
             assert!(stderr.contains("error: rollback incomplete: 1 action(s) restored, 1 failed"));
             assert!(stderr.contains("error: rollback failed for \"src/lib\\u{202E}.rs\": EACCES"));
             assert!(stderr.contains(
-                "error: backup preserved for manual recovery at \"/host/.patchseal-tx-1\""
+                "error: remaining transaction directory for manual inspection at \
+                 \"/host/.patchseal-tx-1\" (backup files may have been partially cleaned up)"
             ));
             assert!(!stderr.contains('\u{202E}'));
             let stdout = String::from_utf8(out).unwrap();
@@ -3095,13 +3109,24 @@ mod tests {
         format: OutputFormat,
         out: &mut W,
     ) -> (u8, String) {
+        apply_failure_warn_into(err, report, format, false, out)
+    }
+
+    /// Like [`apply_failure_into`], with an explicit `two_way_overwrite_warn` flag.
+    fn apply_failure_warn_into<W: Write>(
+        err: &ApplyError,
+        report: &Report,
+        format: OutputFormat,
+        two_way_overwrite_warn: bool,
+        out: &mut W,
+    ) -> (u8, String) {
         let mut err_buf = Vec::new();
         let code = {
             let mut streams = Streams {
                 out,
                 err: &mut err_buf,
             };
-            apply_failure(err, report, format, &mut streams).unwrap()
+            apply_failure(err, report, format, two_way_overwrite_warn, &mut streams).unwrap()
         };
         (code, String::from_utf8(err_buf).unwrap())
     }
@@ -3192,6 +3217,59 @@ mod tests {
         let (code, _) = apply_failure_into(&err, &report, OutputFormat::Text, &mut stub);
         assert_eq!(code, 3);
         assert_eq!(stub.write_calls, 0);
+    }
+
+    #[test]
+    fn cleanup_failed_after_two_way_overwrite_emits_overwrite_warning() {
+        let report = sample_report();
+        let err = ApplyError::CleanupFailed {
+            backup_dir: PathBuf::from("/host/.patchseal-tx-1"),
+            detail: "EBUSY".into(),
+        };
+        let warning = format!("warning: {TWO_WAY_OVERWRITE_WARNING}");
+        for format in [OutputFormat::Text, OutputFormat::Json] {
+            // Phase 2 completed: the warning comes first, then the two cleanup error lines.
+            let mut out = Vec::new();
+            let (code, stderr) = apply_failure_warn_into(&err, &report, format, true, &mut out);
+            assert_eq!(code, 3, "{format:?}");
+            let lines: Vec<&str> = stderr.lines().collect();
+            assert_eq!(lines.len(), 3, "{format:?}: {stderr}");
+            assert_eq!(lines[0], warning, "{format:?}");
+            assert!(
+                lines[1].starts_with(
+                    "error: phase-2 apply completed, but transaction directory cleanup failed"
+                ),
+                "{format:?}: {stderr}"
+            );
+            assert!(
+                lines[2].starts_with("error: phase-2 apply completed; inspect remaining"),
+                "{format:?}: {stderr}"
+            );
+            if format == OutputFormat::Json {
+                let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(json["phase2_completed"], true);
+            } else {
+                assert!(out.is_empty());
+            }
+
+            // Without the flag (dry run, baseline, or no existing-target mutation): no warning.
+            let mut out = Vec::new();
+            let (_, stderr) = apply_failure_warn_into(&err, &report, format, false, &mut out);
+            assert!(
+                !stderr.contains(TWO_WAY_OVERWRITE_WARNING),
+                "{format:?}: {stderr}"
+            );
+        }
+
+        // Pre-phase-2 failures never warn, even with the flag set.
+        let gate = ApplyError::SemanticApprovalRequired {
+            plan_sha256: encode_hex(&report.plan_sha256),
+        };
+        let mut out = Vec::new();
+        let (code, stderr) =
+            apply_failure_warn_into(&gate, &report, OutputFormat::Text, true, &mut out);
+        assert_eq!(code, 1);
+        assert!(!stderr.contains(TWO_WAY_OVERWRITE_WARNING), "{stderr}");
     }
 
     #[test]

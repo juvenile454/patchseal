@@ -339,10 +339,11 @@ pub enum ApplyError {
     },
     /// Wrapped [`GateError`].
     Gate(GateError),
-    /// Phase-2 apply completed (the host **was** modified as planned), but removing the private
-    /// transaction directory afterwards failed.
+    /// Phase-2 apply completed (the host may have been modified as planned), but removing the
+    /// private transaction directory afterwards failed (cleanup may have partially removed
+    /// temporary or backup files).
     ///
-    /// Cleanup may already have removed some temporary and backup files before failing, so the
+    /// Because cleanup may already have removed some temporary and backup files, the
     /// remaining directory is **not** guaranteed to hold a complete backup. Inspect (and remove)
     /// the remaining path manually; do not blindly re-run the apply.
     CleanupFailed {

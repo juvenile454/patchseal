@@ -33,17 +33,15 @@
     "modes_changed": { "$ref": "#/$defs/Count" },
     "renames_applied": { "$ref": "#/$defs/Count" },
     "rollback": {
-      "description": "`not_needed` for every successful apply.",
-      "oneOf": [
-        { "$ref": "#/$defs/RollbackNotNeeded" },
-        { "$ref": "#/$defs/RollbackSucceeded" },
-        { "$ref": "#/$defs/RollbackPartialFailure" }
-      ]
+      "description": "Always `{\"status\": \"not_needed\"}` for a successful apply. A rollback (`succeeded` / `partial_failure`) only ever appears in the error object (error.schema.json), never in an ApplySummary.",
+      "$ref": "#/$defs/RollbackNotNeeded"
     }
   },
   "$defs": {
     "Sha256Hex": {
       "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
       "pattern": "^[0-9a-f]{64}$"
     },
     "Count": {
@@ -56,44 +54,6 @@
       "required": ["status"],
       "properties": {
         "status": { "const": "not_needed" }
-      }
-    },
-    "RollbackSucceeded": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["status", "restored_count"],
-      "properties": {
-        "status": { "const": "succeeded" },
-        "restored_count": { "$ref": "#/$defs/Count" }
-      }
-    },
-    "RollbackPartialFailure": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["status", "restored_count", "failed", "backup_dir_preserved"],
-      "properties": {
-        "status": { "const": "partial_failure" },
-        "restored_count": { "$ref": "#/$defs/Count" },
-        "failed": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/RollbackFailure" }
-        },
-        "backup_dir_preserved": {
-          "type": "string",
-          "description": "Preserved 0700 backup/transaction directory for manual recovery (lossy UTF-8 display of the host path)."
-        }
-      }
-    },
-    "RollbackFailure": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["rel_path", "reason"],
-      "properties": {
-        "rel_path": {
-          "type": "string",
-          "description": "Escaped relative path whose restoration failed (empty string if the transaction directory itself could not be removed)."
-        },
-        "reason": { "type": "string" }
       }
     }
   }

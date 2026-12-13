@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/juvenile454/patchseal/main/docs/schemas/report.schema.json",
+  "title": "patchseal Report (check, and unapproved/error apply)",
+  "description": "Deterministic evaluation report written to stdout by `patchseal check --format json` (exit 0/1/2/3) and by `patchseal apply --format json` when approvals are missing (exit 1/2) or the verdict is `error` (exit 3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "verdict",
+    "exit_code",
+    "sync_mode",
+    "scope",
+    "policy_sha256",
+    "plan_sha256",
+    "host_ref_manifests",
+    "operations",
+    "findings",
+    "findings_truncated",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "verdict": { "$ref": "#/$defs/Verdict" },
+    "exit_code": { "enum": [0, 1, 2, 3] },
+    "sync_mode": { "$ref": "#/$defs/SyncMode" },
+    "scope": { "$ref": "#/$defs/TransferScope" },
+    "policy_sha256": { "$ref": "#/$defs/Sha256Hex" },
+    "plan_sha256": { "$ref": "#/$defs/Sha256Hex" },
+    "host_ref_manifests": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/HostRefManifest" }
+    },
+    "operations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/OpDecision" }
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Finding" },
+      "description": "Flattened cumulative findings, capped at limits.max_report_findings."
+    },
+    "findings_truncated": {
+      "type": "boolean",
+      "description": "true forces verdict `error` (no plan, not approvable)."
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "verdict": { "const": "allow" } }, "required": ["verdict"] },
+      "then": { "properties": { "exit_code": { "const": 0 } } }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "semantic_review" } }, "required": ["verdict"] },
+      "then": { "properties": { "exit_code": { "const": 1 } } }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "quarantine" } }, "required": ["verdict"] },
+      "then": { "properties": { "exit_code": { "const": 2 } } }
+    },
+    {
+      "if": { "properties": { "verdict": { "const": "error" } }, "required": ["verdict"] },
+      "then": { "properties": { "exit_code": { "const": 3 } } }
+    }
+  ],
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Verdict": {
+      "enum": ["allow", "semantic_review", "quarantine", "error"]
+    },
+    "Tier": {
+      "enum": ["allow", "semantic_review", "agent_instruction", "quarantine_hard", "structural_error"]
+    },
+    "Severity": {
+      "enum": ["info", "low", "medium", "high", "error"]
+    },
+    "OpKind": {
+      "enum": [
+        "upsert_file",
+        "delete",
+        "create_dir",
+        "replace_dir",
+        "symlink",
+        "mode_change",
+        "rename",
+        "gitlink",
+        "special"
+      ]
+    },
+    "SyncMode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "baseline_sha256"],
+          "properties": {
+            "mode": { "const": "three_way" },
+            "baseline_sha256": { "$ref": "#/$defs/Sha256Hex" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": { "const": "two_way_no_baseline" }
+          }
+        }
+      ]
+    },
+    "TransferScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["include_gitignored", "excluded_dirs", "worktree_mode", "scope_digest"],
+      "properties": {
+        "include_gitignored": { "type": "boolean" },
+        "excluded_dirs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Folded, sorted, de-duplicated directory component names."
+        },
+        "worktree_mode": { "type": "boolean" },
+        "scope_digest": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "HostRefManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rel_path", "sha256", "kind", "parse_ok"],
+      "properties": {
+        "rel_path": { "type": "string" },
+        "sha256": {
+          "$ref": "#/$defs/Sha256Hex",
+          "description": "SHA-256 of the host manifest bytes (64 zeros if unreadable)."
+        },
+        "kind": { "enum": ["package.json", "Cargo.toml"] },
+        "parse_ok": { "type": "boolean" }
+      }
+    },
+    "SurfaceDelta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["analyzer", "added", "modified", "removed", "escalation_tokens"],
+      "properties": {
+        "analyzer": { "type": "string" },
+        "added": { "type": "array", "items": { "type": "string" } },
+        "modified": { "type": "array", "items": { "type": "string" } },
+        "removed": { "type": "array", "items": { "type": "string" } },
+        "escalation_tokens": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "Finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "tier",
+        "severity",
+        "verdict",
+        "rel_path",
+        "message",
+        "surface_delta",
+        "line",
+        "column",
+        "approvable"
+      ],
+      "properties": {
+        "rule_id": {
+          "type": "string",
+          "description": "Stable rule code, e.g. PS-TIER1-GIT (see CONTRACT.md section 4)."
+        },
+        "tier": { "$ref": "#/$defs/Tier" },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "verdict": { "$ref": "#/$defs/Verdict" },
+        "rel_path": {
+          "type": "string",
+          "description": "Display-safe (escaped) relative path."
+        },
+        "message": { "type": "string" },
+        "surface_delta": {
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/SurfaceDelta" }]
+        },
+        "line": { "type": ["integer", "null"], "minimum": 1 },
+        "column": { "type": ["integer", "null"], "minimum": 1 },
+        "approvable": { "type": "boolean" }
+      }
+    },
+    "OpDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op_index",
+        "op_kind",
+        "rel_path",
+        "from_path",
+        "op_digest",
+        "verdict",
+        "tier",
+        "approvable",
+        "findings"
+      ],
+      "properties": {
+        "op_index": { "type": "integer", "minimum": 0 },
+        "op_kind": { "$ref": "#/$defs/OpKind" },
+        "rel_path": {
+          "type": "string",
+          "description": "Escaped display path (destination path for rename)."
+        },
+        "from_path": {
+          "type": ["string", "null"],
+          "description": "Escaped source path; non-null only for rename."
+        },
+        "op_digest": {
+          "$ref": "#/$defs/Sha256Hex",
+          "description": "Approval handle for --approve / --approve-file / [[approved_pins]]."
+        },
+        "verdict": { "$ref": "#/$defs/Verdict" },
+        "tier": { "$ref": "#/$defs/Tier" },
+        "approvable": { "type": "boolean" },
+        "findings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Finding" }
+        }
+      }
+    }
+  }
+}

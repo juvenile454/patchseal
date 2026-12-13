@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/juvenile454/patchseal/main/docs/schemas/baseline.schema.json",
+  "title": "patchseal baseline --format json (stdout summary)",
+  "description": "Summary printed to stdout by `patchseal baseline --format json` (exit 0). It describes the manifest that was written to --out; it is NOT the schema of the manifest file itself.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "out", "entries", "baseline_sha256"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "out": {
+      "type": "string",
+      "description": "The --out path exactly as given on the command line (lossy UTF-8)."
+    },
+    "entries": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of manifest entries (files, directories, symlinks) captured."
+    },
+    "baseline_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the manifest; reported as sync_mode.baseline_sha256 by later three-way checks."
+    }
+  }
+}

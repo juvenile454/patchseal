@@ -13,7 +13,17 @@ Security problems go through [`SECURITY.md`](SECURITY.md), not public issues.
   `rustup toolchain install stable --component rustfmt clippy`.
 - A Unix host (Linux or macOS). Apply-time confinement is Unix-only in v0.1.
 - Python 3 (standard library only) for the Unicode table generator check.
-- GNU `tar` and `git` on `PATH` (used by tests that build real archives and worktrees).
+- GNU `tar` and `git` on `PATH` (used by tests that build real archives and worktrees). On Linux this
+  is the system `tar`. On macOS the system `tar` is `bsdtar`, whose archives do not match the GNU
+  producer profile the tests exercise, so install GNU tar and put it first on `PATH`:
+
+  ```bash
+  brew install gnu-tar
+  export PATH="$(brew --prefix gnu-tar)/libexec/gnubin:$PATH"
+  tar --version    # must report "tar (GNU tar) ..."
+  ```
+
+  Run the full test suite from a shell with that `PATH`.
 - Optional: `cargo-deny` for `cargo deny check`.
 
 ## Build and verify
@@ -52,6 +62,29 @@ cargo deny check
 In the feature-isolated runs, integration suites only build when their `required-features` are
 enabled: `corpus_adversarial` (`dir-delta` + `tar`), `corpus_benign` (`dir-delta`), and
 `apply_toctou` (`dir-delta` + `tar` + `apply`).
+
+## Reproducible local release builds
+
+Release binaries embed absolute source paths (your home directory, `$CARGO_HOME`, the checkout, the
+Rust sysroot) in panic messages and debug metadata. For a local release build that is comparable
+across machines, remap those prefixes. `rustc` applies the **last matching** `--remap-path-prefix`,
+so list them from the most general to the most specific: `$HOME` first, then `$CARGO_HOME`, then
+`$PWD`, then the sysroot.
+
+```bash
+SYSROOT="$(rustc --print sysroot)"
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+RUSTFLAGS="--remap-path-prefix=$HOME=/home/user \
+  --remap-path-prefix=$CARGO_HOME_DIR=/cargo \
+  --remap-path-prefix=$PWD=/src \
+  --remap-path-prefix=$SYSROOT=/rustc" \
+  cargo build --release --locked -p patchseal
+```
+
+Use the same toolchain (`rustc -V`), target, and `Cargo.lock` when you compare two builds. Do not
+distribute binaries you built locally *without* remapping (for example the audit builds in
+`target/`): they leak your local paths and are not reproducible. Official release artifacts come
+from the release workflow, not from a contributor machine.
 
 ## Coding invariants
 
@@ -130,4 +163,6 @@ Non-allow results from the replay are not automatically false positives; triage 
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this
 project, as defined in the Apache-2.0 license, is dual licensed under `Apache-2.0 OR MIT`, without any
-additional terms or conditions.
+additional terms or conditions. The generated Unicode tables in `patchseal-core`
+(`path/unicode_tables.rs`) additionally carry the Unicode-3.0 terms of the UCD data they are derived
+from (`LICENSE-UNICODE`), so the `patchseal-core` package is `(Apache-2.0 OR MIT) AND Unicode-3.0`.

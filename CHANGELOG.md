@@ -8,8 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [0.1.0] - Unreleased
 
 First version of `patchseal` (`patchseal-core` library and `patchseal` CLI). The release date is stamped
-when the release is cut. Rust `1.88` MSRV, edition 2024, `#![forbid(unsafe_code)]`,
-`Apache-2.0 OR MIT`.
+when the release is cut. Rust `1.88` MSRV, edition 2024, `#![forbid(unsafe_code)]`. Workspace and CLI
+are `Apache-2.0 OR MIT`; `patchseal-core` is `(Apache-2.0 OR MIT) AND Unicode-3.0` because it embeds
+generated UCD `18.0.0` tables (`LICENSE-UNICODE` ships in the `patchseal-core` package; binary release
+tarballs bundle `THIRD_PARTY_NOTICES.txt`).
 
 Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md) for the reasoning):
 
@@ -23,8 +25,13 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
   edits are preserved, `H == B` changes apply, divergent `H` is reported as drift/conflict. A host-defined
   `TransferScope` (default excluded directories `.direnv`, `.venv`, `__pycache__`, `node_modules`,
   `target`, `venv`; top-level `.git` never captured or pruned) is enforced identically by the baseline,
-  both adapters, pruning, and apply. Two-way inspection without a baseline is allowed for read-only
-  checks; destructive actions are refused fail-closed.
+  both adapters, pruning, and apply. Without a baseline the sync is two-way
+  (`SyncMode::TwoWayNoBaseline`): deletions and renames are always refused (`BaselineRequired`), and
+  overwriting or changing the mode of an existing host file is refused by default unless
+  `--allow-two-way-overwrite` (library: `ApprovalSet::allow_two_way_overwrite`) is passed together
+  with a plan digest (`--expect-plan`, or `expect_plan_sha256` in `--approve-file`); a real apply
+  prints a `stderr` warning. Pure new creations are allowed. `--prune-missing` only prunes entries
+  present in the baseline within the same scope.
 - **Input adapters.**
   - `DirectoryDelta` (`--from`, including `git worktree` via `--worktree`) with descriptor-relative,
     no-follow scanning, hardlink inventory, and source-stability detection.
@@ -45,10 +52,19 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
   `PS-*` namespaces documented in `docs/CONTRACT.md`.
 - **Positive `ALLOW` analyzers** for `package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`,
   `build.rs` (structural token comparison via `proc-macro2`), and `pyproject.toml`, plus host-manifest
-  indirection checks. Anything unproven or unparseable escalates.
+  indirection checks. Anything not positively proven benign escalates: a parseable but unproven edit is
+  `SemanticReview` or `Quarantine`, and an unparseable supported manifest or build script is
+  `Quarantine` (exit `2`, approvable, never `Allow`). By contrast, malformed input or control data
+  (tar structure, paths, symlinks, limits, `.patchseal.toml`, baseline, `--approve-file`, invalid
+  UTF-8/NUL/UTF-16 BOM in agent-instruction files) is a non-approvable `Verdict::Error` (exit `3`).
 - **Sealed `ApplyPlan`** with domain-separated `plan_sha256` and per-operation `op_digest`; non-approvable
-  operations or truncated findings force `Verdict::Error` and no plan. Approval matrix by verdict tier
-  (`--expect-plan`, `--approve`, `--approve-semantic`, `--approve-file`, host `[[approved_pins]]`).
+  operations or truncated findings force `Verdict::Error` and no plan. Approval matrix by verdict tier:
+  `Allow` needs no approval; `SemanticReview` needs a plan digest plus `--approve-semantic` or
+  `--approve <op_digest>`, or a host pin; `Quarantine` needs a plan digest plus `--approve <op_digest>`
+  (or `--approve-file`) for each operation, or a host pin; `Error` is never approvable. Host
+  `[[approved_pins]]` are bound to `op_digest` (not `plan_sha256`) and honoured by `apply` only. The
+  root identity (`st_dev`, `st_ino`) is sealed in memory in the plan and re-verified under the lock; it
+  is not part of `plan_sha256`.
 - **Two-phase `ApplyRoot`** with a cooperative root lock, live-context revalidation (root identity, sealed
   limits, policy provenance, host manifests, checked-absent and checked-dir manifests), same-filesystem `0700`
   backup directory, reverse-order rollback, Linux `openat2` + `renameat2(NOREPLACE)`, and macOS
@@ -57,15 +73,22 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
   `lockfiles`, `rules`, `approved_pins`), self-protected, loaded only from trusted host paths.
 - **Resource budgets** (`Limits`) enforced before allocation across adapters, parsers, and the engine.
 - **CLI** `patchseal baseline | check | apply` with exit codes `0`/`1`/`2`/`3`, text and JSON output,
-  `--dry-run`, and a control-file trust boundary (policy, baseline, and approval files rejected inside the
-  sandbox; baseline and approval files also rejected inside the host workspace).
+  `--dry-run`, `--allow-two-way-overwrite`, and a control-file trust boundary (policy, baseline, and
+  approval files rejected inside the sandbox; baseline and approval files also rejected inside the host
+  workspace). Exit `3` covers pre-apply errors (host untouched), phase-2 I/O errors (with rollback
+  status), `CleanupFailed` (phase 2 completed; `txn_dir_to_inspect`), and `stdout` write errors after
+  `apply` or `baseline --out` (writes already landed); it does not always mean "nothing was written".
+- **JSON schemas.** Every `--format json` document, including the `ApplySummary`, carries
+  `"schema_version": 1`; JSON Schemas live in `docs/schemas/*.schema.json`.
 - **Library features** `dir-delta`, `tar`, `apply` (all default).
-- **Evaluation.** 741 tests: 540 core unit tests; 66 adversarial acceptance tests covering all 30 live
+- **Evaluation.** 780 tests: 552 core unit tests; 66 adversarial acceptance tests covering all 30 live
   corpus cases (`#01`–`#30`) and every `covered`/`partial` vector of the B01–B33 matrix; 9 benign tests
-  driving 140 synthetic developer-workflow fixtures with 0 false positives plus sharpness controls; 22
-  deterministic barrier/TOCTOU and live-context apply tests; 78 CLI unit tests, 24 CLI end-to-end tests,
-  and 2 doctests (one runnable, one `no_run` compile-checked). Release binary: 2.15 MiB (2.25 MB) on
-  `x86_64-unknown-linux-gnu`.
+  driving at least 140 synthetic developer-workflow fixtures with 0 false positives on those fixtures
+  plus sharpness controls; 22 deterministic barrier/TOCTOU and live-context apply tests; 94 CLI unit
+  tests, 35 CLI end-to-end tests, and 2 doctests. The benign result is synthetic and is not a
+  measurement on real repositories. Release binary: about 2.2 MiB (2,257,184 bytes) with the checkout's
+  stripped `[profile.release]` on `x86_64-unknown-linux-gnu` with `rustc 1.96.0`; `cargo install`
+  uses Cargo's default unstripped release profile and produces a larger binary.
 - Example `smolvm_tar_gate`: offline integration of the tar adapter, `evaluate`, and `apply` (clean,
   quarantined, and rejected exports, including the library approval API).
 - `scripts/replay_oss_benign.sh` to replay real git history through `patchseal baseline` and `check`.
@@ -75,6 +98,9 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
 
 - Replacing an existing file is not a kernel-atomic compare-and-swap, multi-file apply is not
   crash-atomic, and the root lock is advisory; an actively hostile same-privilege host process is out of scope.
+- Two-way syncs (no baseline) have no session drift protection; a baseline is strongly recommended.
+- `scripts/replay_oss_benign.sh` results on real repositories are not part of the evaluation above;
+  non-allow results from a replay require manual triage.
 - Symlinks and gitlinks are never materialized on the host (always `Verdict::Error`).
 - FD-confined host operations are Unix-only; other platforms fail closed.
 - `B31` (OverlayFS internals) and `B15`–`B17`, `B19` (unified-diff vectors) are deferred; `B12`, `B18`,

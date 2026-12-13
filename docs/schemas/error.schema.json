@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/juvenile454/patchseal/main/docs/schemas/error.schema.json",
+  "title": "patchseal runtime / apply error object (exit 3, --format json)",
+  "description": "Written to stdout when a runtime or apply error occurs and stdout is still writable. CLI argument-parse errors never produce JSON (stderr only, empty stdout), and a failing stdout write cannot be reported on stdout at all. The three shapes are mutually exclusive.",
+  "oneOf": [
+    { "$ref": "#/$defs/PlainError" },
+    { "$ref": "#/$defs/Phase2FailedError" },
+    { "$ref": "#/$defs/CleanupFailedError" }
+  ],
+  "$defs": {
+    "Count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "PlainError": {
+      "description": "Pre-apply error (host unmodified) or any other plain failure (format_error).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "error"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "error": { "type": "string" }
+      }
+    },
+    "Phase2FailedError": {
+      "description": "ApplyError::Phase2Failed (format_error_with_rollback): the host WAS mutated; inspect `rollback`. The CLI only emits `succeeded` or `partial_failure` here.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "error", "rollback"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "error": { "type": "string" },
+        "rollback": {
+          "oneOf": [
+            { "$ref": "#/$defs/RollbackSucceeded" },
+            { "$ref": "#/$defs/RollbackPartialFailure" }
+          ]
+        }
+      }
+    },
+    "CleanupFailedError": {
+      "description": "ApplyError::CleanupFailed (format_error_cleanup_failed): phase 2 completed (host may have been modified as planned); removing the transaction directory failed and may have removed part of its contents.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "error", "phase2_completed", "txn_dir_to_inspect"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "error": { "type": "string" },
+        "phase2_completed": { "const": true },
+        "txn_dir_to_inspect": {
+          "type": "string",
+          "description": "Remaining transaction directory to inspect manually before retrying (lossy UTF-8 display of the host path)."
+        }
+      }
+    },
+    "RollbackSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "restored_count"],
+      "properties": {
+        "status": { "const": "succeeded" },
+        "restored_count": { "$ref": "#/$defs/Count" }
+      }
+    },
+    "RollbackPartialFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "restored_count", "failed", "backup_dir_preserved"],
+      "properties": {
+        "status": { "const": "partial_failure" },
+        "restored_count": { "$ref": "#/$defs/Count" },
+        "failed": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RollbackFailure" }
+        },
+        "backup_dir_preserved": {
+          "type": "string",
+          "description": "Preserved 0700 backup/transaction directory for manual recovery (lossy UTF-8 display of the host path)."
+        }
+      }
+    },
+    "RollbackFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rel_path", "reason"],
+      "properties": {
+        "rel_path": {
+          "type": "string",
+          "description": "Escaped relative path whose restoration failed (empty string if the transaction directory itself could not be removed)."
+        },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

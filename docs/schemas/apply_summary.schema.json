@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/juvenile454/patchseal/main/docs/schemas/apply_summary.schema.json",
+  "title": "patchseal ApplySummary (apply, exit 0)",
+  "description": "Written to stdout by `patchseal apply --format json` on success (exit 0), including `--dry-run`. For a dry run the counters are the mutations that WOULD be performed (no per-path preview; use `check --format json` for that).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "plan_sha256",
+    "dry_run",
+    "applied_actions",
+    "files_written",
+    "files_deleted",
+    "dirs_created",
+    "dirs_deleted",
+    "modes_changed",
+    "renames_applied",
+    "rollback"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "plan_sha256": { "$ref": "#/$defs/Sha256Hex" },
+    "dry_run": { "type": "boolean" },
+    "applied_actions": {
+      "$ref": "#/$defs/Count",
+      "description": "Total physical actions processed, including verify-only actions (e.g. CreateDir with MustBeDir) that do not mutate the host."
+    },
+    "files_written": { "$ref": "#/$defs/Count" },
+    "files_deleted": { "$ref": "#/$defs/Count" },
+    "dirs_created": { "$ref": "#/$defs/Count" },
+    "dirs_deleted": { "$ref": "#/$defs/Count" },
+    "modes_changed": { "$ref": "#/$defs/Count" },
+    "renames_applied": { "$ref": "#/$defs/Count" },
+    "rollback": {
+      "description": "`not_needed` for every successful apply.",
+      "oneOf": [
+        { "$ref": "#/$defs/RollbackNotNeeded" },
+        { "$ref": "#/$defs/RollbackSucceeded" },
+        { "$ref": "#/$defs/RollbackPartialFailure" }
+      ]
+    }
+  },
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "RollbackNotNeeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "const": "not_needed" }
+      }
+    },
+    "RollbackSucceeded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "restored_count"],
+      "properties": {
+        "status": { "const": "succeeded" },
+        "restored_count": { "$ref": "#/$defs/Count" }
+      }
+    },
+    "RollbackPartialFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "restored_count", "failed", "backup_dir_preserved"],
+      "properties": {
+        "status": { "const": "partial_failure" },
+        "restored_count": { "$ref": "#/$defs/Count" },
+        "failed": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RollbackFailure" }
+        },
+        "backup_dir_preserved": {
+          "type": "string",
+          "description": "Preserved 0700 backup/transaction directory for manual recovery (lossy UTF-8 display of the host path)."
+        }
+      }
+    },
+    "RollbackFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rel_path", "reason"],
+      "properties": {
+        "rel_path": {
+          "type": "string",
+          "description": "Escaped relative path whose restoration failed (empty string if the transaction directory itself could not be removed)."
+        },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

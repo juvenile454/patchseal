@@ -15,15 +15,42 @@ Until `1.0`, fixes land on the latest `0.x` release line only.
 
 For deltas that come from a directory or a tar archive, `patchseal` aims to guarantee that a change
 which could cause **silent host-side code execution**, or that escapes the intended workspace, is
-never applied without an explicit, digest-pinned approval, and that unprovable input is rejected
-outright:
+never applied without an explicit approval, and that unprovable input is rejected outright:
 
 - no path traversal, symlink, hardlink, special-file, or case/Unicode/NTFS-alias escape;
 - no silent creation, modification, or deletion of git, IDE, agent, shell/env, CI, hook, or
   binary-planting surfaces, or of `.patchseal.toml`;
-- approvals are bound to the exact plan and operation digests, and `Verdict::Error` is never approvable;
+- approvals follow one exact matrix, and `Verdict::Error` is never approvable and never produces a
+  plan:
+  - `Allow` (exit `0`): no policy approval needed. Under a two-way sync (no `--baseline`), modifying
+    existing files still requires a baseline, or `--allow-two-way-overwrite` with a plan digest;
+    deletions and renames always require a baseline.
+  - `SemanticReview` (exit `1`): `--approve-semantic` plus the plan digest (`--expect-plan` or
+    `--approve-file`), **or** individual `--approve <op_digest>` plus the plan digest, **or** a host
+    `[[approved_pins]]` entry in `.patchseal.toml`.
+  - `Quarantine` (exit `2`): individual `--approve <op_digest>` (or `--approve-file`) plus the plan
+    digest for each quarantined operation, **or** a host `[[approved_pins]]` entry.
+  - `Error` (exit `3`): never approvable, no plan.
+- host `[[approved_pins]]` are bound to an exact `op_digest`, not to `plan_sha256`, so they stay valid
+  across changing plans and unrelated sibling files; they are the host owner's standing decision, and
+  removing one from `.patchseal.toml` revokes it (the policy digest changes, so earlier plans are
+  invalidated). They do not change `check`'s verdict or exit code;
+- a plan seals the sync mode, scope, policy digest, consulted host manifests and every operation; the
+  host root identity (`st_dev`, `st_ino`) is sealed in memory inside the `ApplyPlan` and re-verified
+  under the root lock (it is not part of the hashed `plan_sha256`);
+- failures are classified by what failed: malformed *input or control data* (tar structure,
+  paths, symlinks, limits, `.patchseal.toml`, baseline, `--approve-file`, invalid UTF-8/NUL/UTF-16 BOM
+  in agent-instruction files) is `Verdict::Error`; an *unparseable supported project manifest or build
+  script* (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
+  `pyproject.toml`) is `Quarantine` (approvable, never `Allow`); a parseable manifest edit that is not
+  positively proven benign is `SemanticReview` or `Quarantine`, never `Allow`;
 - resource limits are enforced before allocation;
 - the library and CLI contain no `unsafe` code.
+
+Exit code `3` is not a blanket "nothing was written" signal. It covers pre-apply errors (host
+untouched), phase-2 I/O errors (with a reported rollback status), `CleanupFailed` (phase 2 completed;
+inspect the reported transaction directory), and `stdout` write errors after `apply` or
+`baseline --out` (the writes already landed). Read `stderr` before retrying.
 
 A violation of any of these (a delta that reaches the host, or is classified more leniently than the
 documented contract, when it should not be) is in scope for a security report.
@@ -70,10 +97,14 @@ systems you own.
 
 ## What to expect
 
-- Acknowledgement within **5 working days**.
-- An initial assessment (accepted, needs more information, or out of scope) within **14 days**.
-- A fix, or an agreed mitigation and timeline, normally within **90 days** of the report.
-- Coordinated disclosure: we publish a GitHub security advisory and a patched release together, and credit
-  you unless you prefer to stay anonymous. Please do not disclose publicly before then.
+`patchseal` is maintained by volunteers. The following are **best-effort goals, not a service-level
+agreement** or contractual commitment:
 
-These are best-effort targets for a volunteer-maintained project, not contractual commitments.
+- Acknowledgement within about **5 working days**.
+- An initial assessment (accepted, needs more information, or out of scope) within about **14 days**.
+- A fix, or an agreed mitigation and timeline, normally within about **90 days** of the report.
+- Coordinated disclosure: we aim to publish a GitHub security advisory and a patched release together,
+  and credit you unless you prefer to stay anonymous. Please do not disclose publicly before then.
+
+Reports are handled only through the private GitHub channel above; there is no private email address
+for vulnerability reports.

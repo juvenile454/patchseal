@@ -5,7 +5,7 @@ coding agent sandbox against a trusted host workspace, and apply them through a 
 fd-confined, two-phase transaction.
 
 MSRV `1.88` · `#![forbid(unsafe_code)]` · pure Rust, no `serde_derive` / `syn` in the active build
-graph · `Apache-2.0 OR MIT`
+graph · `(Apache-2.0 OR MIT) AND Unicode-3.0`
 
 If you just want the command-line tool, use the [`patchseal`](https://crates.io/crates/patchseal)
 crate instead.
@@ -46,40 +46,95 @@ operations are Unix-only; elsewhere they return `GateError::UnsupportedPlatformP
 patchseal-core = "0.1"
 ```
 
+The example below is a complete, host-safe flow. It uses a pre-session `BaselineManifest`
+(three-way sync) and loads the host-owned `.patchseal.toml` only when it exists:
+
 ```rust
 use std::path::Path;
 
 use patchseal_core::{
-    ApplyRoot, ApprovalSet, DirDeltaOptions, HostFsSnapshot, Policy, TransferScope, Verdict,
-    apply, evaluate, from_directory_delta,
+    ApplyRoot, ApprovalSet, BaselineManifest, DirDeltaOptions, HostFsSnapshot, Limits, Policy,
+    RelPath, SafeDir, TransferScope, Verdict, apply, evaluate, from_directory_delta,
+    load_from_host,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = Path::new("/path/to/host-workspace");
     let sandbox = Path::new("/path/to/sandbox-copy");
+    // Captured with `BaselineManifest::capture` (or `patchseal baseline`) BEFORE the agent started,
+    // and stored outside both the sandbox and the host workspace.
+    let baseline_file = Path::new("/path/to/control/baseline.json");
 
-    let policy = Policy::default();
+    // Fall back to the defaults ONLY when `.patchseal.toml` is absent. Never swallow the load
+    // error with a default fallback: that would silently ignore a parse error, a symlink, or an
+    // oversized policy file and run with weaker rules than the host configured.
+    let limits = Limits::default();
+    let host_dir = SafeDir::open_root(host)?;
+    let policy_rel = RelPath::parse_str(".patchseal.toml", &limits)?;
+    let policy = if host_dir.lstat_rel(&policy_rel)?.is_none() {
+        Policy::default()
+    } else {
+        load_from_host(&host_dir, &policy_rel, &limits)?
+    };
+
+    let baseline = BaselineManifest::from_json_bytes(&std::fs::read(baseline_file)?, &policy.limits)?;
     let snapshot = HostFsSnapshot::open(host, policy.limits.clone())?;
     let opts = DirDeltaOptions { scope: TransferScope::default(), detect_deletes: false };
 
-    let changeset = from_directory_delta(sandbox, &snapshot, None, &opts, &policy.limits)?;
+    let changeset =
+        from_directory_delta(sandbox, &snapshot, Some(&baseline), &opts, &policy.limits)?;
     let report = evaluate(&changeset, &snapshot, &policy);
 
+    // `plan()` is `None` whenever any operation is non-approvable (`Verdict::Error`).
     if report.verdict == Verdict::Allow {
         if let Some(plan) = report.plan() {
             let root = ApplyRoot::open(host)?;
             let summary = apply(&root, plan, &ApprovalSet::default(), false)?;
-            println!("{summary:?}");
+            println!("{}", summary.host_mutation_count());
         }
     }
     Ok(())
 }
 ```
 
-Approvals (`ApprovalSet::approve_semantic`, `approved_ops`) must be paired with
-`expect_plan_sha256` and never apply to `Verdict::Error`. For destructive syncs, capture a
-`BaselineManifest` and pass it to the adapter with `detect_deletes: true` (or
-`prune_missing_as_deletes: true` for tar).
+### Approvals
+
+`ApprovalSet` carries the approvals for operations that are not `Allow`. The same matrix applies in
+the CLI and the library:
+
+| Verdict | Needs |
+|---|---|
+| `Allow` | No policy approval (`expect_plan_sha256` optional). Under a two-way sync, modifying existing files still needs a baseline, or `allow_two_way_overwrite` plus `expect_plan_sha256` |
+| `SemanticReview` | `expect_plan_sha256` plus `approve_semantic`, **or** `expect_plan_sha256` plus the operation's digest in `approved_ops`, **or** a host `[[approved_pins]]` entry |
+| `Quarantine` | `expect_plan_sha256` plus the digest of **each** quarantined operation in `approved_ops`, **or** a host `[[approved_pins]]` entry. `approve_semantic` never approves it |
+| `Error` | Never approvable; `report.plan()` is `None` |
+
+Host `[[approved_pins]]` in `.patchseal.toml` are bound to one `op_digest`, not to `plan_sha256`, so they
+stay valid while the rest of the plan changes. Removing a pin from `.patchseal.toml` revokes it (and
+changes `policy_sha256`, which invalidates previously sealed plans). The root identity (`st_dev`,
+`st_ino`) is sealed in memory inside the `ApplyPlan` and re-verified under the root lock; it is not
+part of `plan_sha256`.
+
+### Two-way mode and destructive syncs
+
+Pass the baseline to the adapter (`Some(&baseline)`). Only a baseline makes deletions possible: use
+`detect_deletes: true` for the directory adapter or `prune_missing_as_deletes: true` for the tar
+adapter. Pruning considers only entries recorded in the baseline within the same `TransferScope`.
+A `DirectoryDelta` can also emit deletions for a type change (for example file to directory) without
+`detect_deletes`; inspect every operation in the report before applying.
+
+Without a baseline (`None`, `SyncMode::TwoWayNoBaseline`) there is no session drift protection:
+
+- deletions and renames are **always** refused (`BaselineRequired`);
+- overwriting an existing file or changing its mode is refused by default, even for `Allow`
+  operations. Set `ApprovalSet::allow_two_way_overwrite = true` together with `expect_plan_sha256`
+  to opt in;
+- purely new files and directories can still be created.
+
+Errors are classified by what failed: malformed input or control data (tar structure, paths,
+symlinks, limits, policy, baseline) is `Verdict::Error`; an unparseable supported project manifest or
+build script (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
+`pyproject.toml`) is `Verdict::Quarantine`, which is approvable but never `Allow`.
 
 ## Safety notes
 
@@ -95,4 +150,7 @@ Approvals (`ApprovalSet::approve_semantic`, `approved_ops`) must be paired with
 - Threat model: <https://github.com/juvenile454/patchseal/blob/main/THREAT_MODEL.md>
 - Technical contract (interfaces, invariants, limits): <https://github.com/juvenile454/patchseal/blob/main/docs/CONTRACT.md>
 
-Licensed under either of Apache License 2.0 or MIT at your option.
+Licensed under `(Apache-2.0 OR MIT) AND Unicode-3.0`: the code is available under either the Apache
+License 2.0 or the MIT license at your option, and the generated Unicode tables in
+`src/path/unicode_tables.rs` (derived from Unicode Character Database 18.0.0 data) are additionally
+subject to the Unicode License v3, included as `LICENSE-UNICODE`.

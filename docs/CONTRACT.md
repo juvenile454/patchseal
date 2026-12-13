@@ -1,7 +1,10 @@
 # patchseal v0.1 Technical Contract
 
-**Crate versions:** `patchseal-core 0.1.0`, `patchseal 0.1.0`  
-**License:** `Apache-2.0 OR MIT` · **MSRV:** `1.88` · **Safety:** `#![forbid(unsafe_code)]`, zero `serde_derive` or active `syn` in the build graph.
+**Crate versions:** `patchseal-core 0.1.0`, `patchseal 0.1.0`
+
+**License:** workspace and `patchseal` CLI: `Apache-2.0 OR MIT`; `patchseal-core`: `(Apache-2.0 OR MIT) AND Unicode-3.0` (the generated UCD 18.0.0 tables in `path/unicode_tables.rs` are covered by the Unicode License v3; the notice ships as `crates/patchseal-core/LICENSE-UNICODE`).
+
+**MSRV:** `1.88` · **Safety:** `#![forbid(unsafe_code)]`, zero `serde_derive` or active `syn` in the build graph.
 
 This document is the single source of truth for all module interfaces, security invariants, wire formats, rule namespaces, and acceptance requirements in `patchseal` v0.1.
 
@@ -34,7 +37,13 @@ This document is the single source of truth for all module interfaces, security 
   - `B != S` and `H == S` -> identical post-image -> **No-op**.
   - `B != S`, `H != B`, and `H != S` -> **Conflict / Base-Drift** (`BaseExpectation` stays bound to `B`, so Phase-1 drift detection rejects silent overwrite or delete).
 - **Two-way quickstart (`check --from <sandbox> --to <host>` without `--baseline`):**
-  Permitted for read-only inspection and non-destructive evaluation, explicitly marked `SyncMode::TwoWayNoBaseline` in `Report` with a visible warning. Destructive syncs (`--prune-missing`, `detect_deletes: true`, or any `DeleteFile`/`DeleteSymlink`/`DeleteDir`/`Rename` action under `SyncMode::TwoWayNoBaseline` during `apply`) are **rejected fail-closed** with `GateError::BaselineRequired` / `ApplyError::BaselineRequired` (enforced in both adapters and `ApplyRoot`).
+  Permitted for inspection and non-destructive evaluation, explicitly marked `SyncMode::TwoWayNoBaseline` in `Report` (`sync_mode.mode = "two_way_no_baseline"`) with a visible warning in `warnings`. `check` never blocks on this mode; the restrictions below are enforced by the adapters (deletes) and by `apply` (`ApplyRoot`), always **before** any host mutation:
+  - **Deletions and renames are always rejected.** `--prune-missing` / `detect_deletes: true` fail in both adapters with `GateError::BaselineRequired`, and any `DeleteFile` / `DeleteSymlink` / `DeleteDir` / `Rename` action in a `TwoWayNoBaseline` plan is rejected by `apply` with `ApplyError::Gate(BaselineRequired)` (exit `3`), **even with** `--allow-two-way-overwrite`. A type replacement (e.g. file -> directory) that would need a delete is likewise rejected (`PS-VTREE-TYPE-CHANGE`, `Verdict::Error`).
+  - **Overwriting existing host files is rejected by default.** A `WriteFile` with `BaseExpectation::MustMatchFile` (replacing an existing file) or any `SetMode` (`PlannedActionKind::is_existing_target_mutation`) is rejected with `BaselineRequired` (exit `3`) unless the caller passes **both** `--allow-two-way-overwrite` (`ApprovalSet::allow_two_way_overwrite = true`) **and** a pinned plan digest: `--expect-plan <plan_sha256>` or `expect_plan_sha256` in `--approve-file`. `--allow-two-way-overwrite` without a digest fails with `ApplyError::PlanDigestRequired`. The flag is accepted by `apply` only (not by `check`) and is deliberately **not** accepted inside `--approve-file` (an `allow_two_way_overwrite` key there is an unknown key -> exit `3`). A real apply that used it prints a `stderr` warning that session drift protection was disabled.
+  - **Pure creations remain allowed without a baseline:** `WriteFile` with `MustNotExist` and `CreateDir`.
+  - **`--prune-missing`** (three-way only) deletes exactly the entries that are present in the `BaselineManifest` within the same `TransferScope` and absent from the sandbox export. Host files created after the baseline was captured are not in `B` and are therefore preserved. Without `--prune-missing`, absent paths are never deleted; the one exception is that `DirectoryDelta` type replacements under a baseline (file -> directory, directory -> file) emit the required `Delete` ops even without `--prune-missing`, and these are evaluated through all policy tiers like any other delete.
+  - **`BaseExpectation` scope:** every `apply` re-evaluates sandbox and host from scratch, so the plan's `BaseExpectation`s are captured at that evaluation. Without `--expect-plan` they only guard against host drift **during that `apply` run** (Phase 1 -> Phase 2 and between actions), **not** against changes of the sandbox input or host since an earlier `check`. Pin `--expect-plan <plan_sha256>` to bind `apply` to the exact plan that was reviewed.
+  - **`apply --dry-run`** runs the approval checks, static plan checks, live-context revalidation and Phase 1 and prints counters only (`ApplySummary`, `dry_run: true`); it is **not** a per-path preview. For a full per-path preview (including `Allow` writes and deletes) run `check --format json` with identical input and scope flags (`--from`/`--tar`, `--to`, `--baseline`, `--policy`, `--prune-missing`, `--worktree`, `--include-gitignored`) and read `operations[]`.
 - **Unified `TransferScope`:**
   Host-defined (never parsed from untrusted `.gitignore`!), identically enforced across `BaselineManifest`, `DirectoryDelta`, `TarArchive`, pruning, and `ApplyRoot`:
   - `include_gitignored: bool` (default `false`). When `false`, directories whose folded component matches `excluded_dirs` (default sorted: `[".direnv", ".venv", "__pycache__", "node_modules", "target", "venv"]`) are excluded from capture, transfer, and deletion pruning. Regular files whose filename equals an excluded dir name (e.g., a file named `target`) are **not** excluded — `is_path_excluded(rel_path, is_dir)` checks parent components for files and all components for directories.
@@ -61,14 +70,22 @@ This document is the single source of truth for all module interfaces, security 
 - **`Symlink` & `Gitlink` v0.1 contract:**
   - v0.1 never materializes symbolic links or gitlinks onto the host (`PlannedActionKind` intentionally omits `CreateSymlink` and `CreateGitlink`).
   - Every `DeltaOp::Symlink` and `DeltaOp::Gitlink` evaluates to `Verdict::Error` (`approvable = false`, no `ApplyPlan`). `policy::loader` rejects `defaults.reject_symlinks = false` fail-closed in v0.1 (`GateError::PolicyParse`). Deleting an existing host symlink (`DeleteSymlink`) is supported and evaluated through all policy tiers.
-- **Strict approval matrix (enforced over sealed `op_summaries` in `ApplyPlan`):**
-  - `Verdict::Allow` (`Exit 0`): no approval required (`--expect-plan` optional, verified if supplied).
-  - `Verdict::SemanticReview` (`Exit 1`): requires `--expect-plan <plan_sha256>` plus either `--approve-semantic` or matching `--approve <op_digest>`, OR a matching host `.patchseal.toml` `[[approved_pins]]` entry (supplying CLI `--approve` or `--approve-semantic` without `--expect-plan` always fails with `ApplyError::PlanDigestRequired`).
-  - `Verdict::Quarantine` (`Exit 2`): requires matching `--approve <op_digest>` plus `--expect-plan <plan_sha256>`, OR a matching host `.patchseal.toml` `[[approved_pins]]` entry (supplying CLI `--approve` or `--approve-semantic` without `--expect-plan` fails with `ApplyError::PlanDigestRequired`).
-  - Host `.patchseal.toml` `[[approved_pins]]` are explicit host-owned `op_digest` grants bound to exact path, operation kind, pre-image, post-image, and expanded subtree (not plan-bound).
-  - **Live apply context revalidation:** `ApplyPlan` seals the evaluation root `(st_dev, st_ino)` (in-memory seal supplied by `HostFsSnapshot`, not hashed into `plan_sha256`; custom `BaseSnapshot` implementations must supply accurate metadata), sealed policy `Limits`, active policy provenance (`active_policy_rel_path`, `policy_file_sha256`, and optional `external_policy_path`), consulted `HostRefManifest`s, `checked_absent_manifests`, and `checked_dir_manifests`. `ApplyRoot` re-verifies all of them under the cooperative root lock before mutating the host.
+- **Strict approval matrix (enforced over sealed `op_summaries` in `ApplyPlan`; implemented by `verify_approvals`):**
+
+  | Verdict | Exit (`check` / unapproved `apply`) | Approvable by | Unapproved `apply` error |
+  |---|---:|---|---|
+  | `Allow` | `0` | nothing needed (`--expect-plan` optional, verified if supplied) | n/a |
+  | `SemanticReview` | `1` | `--approve-semantic`, or a matching `--approve <op_digest>` / `--approve-file` entry (`approved_ops`, `pins`), each with a pinned plan digest; or a matching host `[[approved_pins]]` entry | `SemanticApprovalRequired` -> `Report` on `stdout`, exit `1` |
+  | `Quarantine` | `2` | a matching `--approve <op_digest>` / `--approve-file` entry with a pinned plan digest; or a matching host `[[approved_pins]]` entry. `--approve-semantic` does **not** cover `Quarantine`. | `ApprovalRequired` -> `Report` on `stdout`, exit `2` |
+  | `Error` | `3` | never (`approvable = false`, no `ApplyPlan`) | `Report` on `stdout` + `stderr` diagnostic, exit `3` |
+
+  - **Plan digest requirement:** supplying any CLI approval input (`--approve`, `--approve-semantic`, or an `--approve-file` with `approve_semantic: true` or a non-empty `approved_ops`/`pins`) **or** `--allow-two-way-overwrite` without a pinned plan digest (`--expect-plan <plan_sha256>` or `expect_plan_sha256` in `--approve-file`) always fails with `ApplyError::PlanDigestRequired` (exit `3`), including for plans whose verdict is `Allow`. A supplied digest that differs from the plan fails with `PlanDigestMismatch` (exit `3`); `--expect-plan` and `expect_plan_sha256` must agree if both are given. Host `[[approved_pins]]` alone never require a digest.
+  - **Approval paths:** (1) `--approve-semantic` + plan digest (all `SemanticReview` ops of exactly that plan); (2) `--approve <op_digest>` (repeatable) or `--approve-file` `approved_ops` / `pins` + plan digest (per operation, plan-bound); (3) host `[[approved_pins]]` in the trusted host policy (`--policy` file or `<host>/.patchseal.toml`, never read from the sandbox).
+  - **Host `[[approved_pins]]`** (`op_digest` as hex64, optional `reason`) are explicit host-owned grants bound to `op_digest`, i.e. to exact path, operation kind, pre-image, post-image, and expanded subtree, but **not** to `plan_sha256`. A pin therefore keeps approving that exact operation when the surrounding plan changes (other files added or removed, sibling operations changed) and is not consumed by use. Pins do **not** change `check`: `check` still reports `Quarantine` / `SemanticReview` and exits `2` / `1`; only `apply` honors them. **Revocation:** remove the entry from the host policy; because `policy_sha256` hashes the pins and is bound into `plan_sha256`, every previously reviewed `plan_sha256` is invalidated by adding or removing a pin (re-run `check` to obtain the new digest), and the operation is again unapproved on the next `apply`.
   - Any supplied CLI `--approve <op_digest>` pin that does not match any operation in the plan fails closed with `ApplyError::UnknownApprovalPin`.
-  - `Verdict::Error` (`Exit 3`): never approvable.
+  - **Mixed-verdict precedence (`verify_approvals`)**, matching `Report::verdict` / `Report::exit_code`: (1) any non-approvable `Error` operation -> `NotApprovable`, exit `3`; (2) otherwise any unpinned `Quarantine` operation -> `ApprovalRequired`, exit `2`; (3) otherwise any unapproved `SemanticReview` operation -> `SemanticApprovalRequired`, exit `1`. An unpinned `Quarantine` operation is reported even if `SemanticReview` operations precede it, and approving all `SemanticReview` operations never hides an unpinned `Quarantine` one.
+  - **Live apply context revalidation:** `ApplyPlan` seals the evaluation root `(st_dev, st_ino)` (an in-memory seal supplied by `HostFsSnapshot`; custom `BaseSnapshot` implementations must supply accurate metadata), sealed policy `Limits`, active policy provenance (`active_policy_rel_path`, `policy_file_sha256`, and optional `external_policy_path`), consulted `HostRefManifest`s, `checked_absent_manifests`, and `checked_dir_manifests`. `ApplyRoot` re-verifies all of them under the cooperative root lock before mutating the host (the root identity again before every Phase-2 action). The root identity is **not** hashed into `plan_sha256`: a plan digest pins plan content, not *which* directory it applies to; the binding to the evaluated root exists only inside the in-memory `ApplyPlan` (the CLI evaluates and applies in one process, so it always matches).
+  - `Verdict::Error` (`Exit 3`): never approvable (see section 2.4 for which failures are `Error` and which are approvable `Quarantine`).
 - **Injection-safe CLI UX:** Approval flags accept only 64-character hex digests (`--expect-plan <hex64>`, `--approve <hex64>`, `--approve-file <json>`). Text output never embeds unquoted untrusted paths into copy-paste commands.
 
 ### 2.3 Fail-Closed GNU+POSIX `TarArchive` Producer Profile (`smolvm`-compatible)
@@ -99,6 +116,11 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
 
 - **No catch-all `INFO`:** Semantic analyzers (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `pyproject.toml`) downgrade to `Severity::Info` / `Verdict::Allow` **only** when the pre-to-post diff is positively proven benign. Any unproven structure, removed `integrity`/`checksum`, changed source kind, or parse error yields at least `Medium` (or `High` for execution surfaces / parse failures).
 - **Cumulative findings:** Every applicable check runs on an operation (path/vtree, policy tier, host-indirection, semantic analyzer, binary magic, Unicode content scan).
+- **Parser errors vs. `Verdict::Error` (three distinct classes, never conflated):**
+  1. **Input / structure / control errors -> exit `3`, non-approvable, no `ApplyPlan`.** Either a runtime error before any `Report` exists (`GateError::TarFormat`, `PolicyParse`, `ManifestParse`, invalid `--approve-file`, `LimitExceeded`, I/O errors; the CLI prints a diagnostic on `stderr` and, with `--format json`, the error object on `stdout`) or `Verdict::Error` inside a `Report` (path / symlink / VTree violations, gitlinks and specials, forbidden Unicode in paths, and invalid UTF-8, NUL bytes or a UTF-16 BOM in an `AGENT_INSTRUCTION` file). Neither can be approved.
+  2. **Unparseable supported project manifests / build scripts -> `Verdict::Quarantine` (exit `2`, `approvable = true`, never `Allow`):** `package.json` (`PS-PKG-PARSE`), `package-lock.json` (`PS-PKG-LOCK-PARSE`), `Cargo.toml` (`PS-CARGO-PARSE`), `Cargo.lock` (`PS-CARGO-LOCK-PARSE`), `build.rs` (`PS-CARGO-BUILD-RS-LEX`), `pyproject.toml` (`PS-PY-PARSE`). All have severity `High`. A broken manifest is attacker-controlled project content, so a human may approve it exactly (`--approve <op_digest>` + plan digest, or a host pin).
+  3. **Parseable manifest edits that are not positively proven benign -> `SemanticReview` (exit `1`) or `Quarantine` (exit `2`), never `Allow`:** e.g. regular dependency changes, `PS-PY-SURFACE`, `PS-IND-UNPARSEABLE-MANIFEST` (host indirection through a manifest that does not parse) at `Low`/`Medium`; lifecycle scripts, exotic dependency sources and execution surfaces at `High`.
+  - *Contrast:* a sandbox `package.json` containing `{ not json` -> `check` exit **`2`**, finding `PS-PKG-PARSE` (`Quarantine`, approvable). A malformed tar archive (`tar archive rejected: ...`) or an unknown key in the host `.patchseal.toml` (`policy parse error: unknown policy key: ...`) -> exit **`3`**, no `Report`, nothing approvable.
 - **Self-protection:** Folded component `".patchseal.toml"` at **any** depth is always `Tier::QuarantineHard`, in addition to `policy.active_policy_rel_path` (if custom).
 - **Exact component matching:** `.git` matches only exact folded component `".git"` — never collides with `.gitignore` (Review-only `Medium`), `.gitattributes` (Tier 1 on `filter=`/`diff=`/`merge=`/`textconv`/`export-subst`, else `Allow`), `.gitmodules` (Tier 1), or `.github/` (Tier 1 for `workflows/**`/`actions/**`, Tier 1b for `copilot-instructions.md`/`instructions/**`/`agents/**`). `.cursor/rules/*.mdc` emits Tier 1b + strict Unicode reject cumulatively alongside `.cursor/**` Tier 1.
 - **`build.rs` structural token equality:** Recursive comparison of two `proc_macro2::TokenStream`s checking `Group` delimiter + inner stream, `Ident` string, `Punct` char + `Spacing`, and `Literal` string (ignoring `Span`s), bounded by `limits.max_token_depth`, **never** `.to_string()`. A newly created `build.rs` (no pre-image) never downgrades to `Info`.
@@ -191,7 +213,7 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
 - `ApplyRoot::open(path: &Path) -> Result<ApplyRoot, ApplyError>`
 - `apply(root: &ApplyRoot, plan: &ApplyPlan, approvals: &ApprovalSet, dry_run: bool) -> Result<ApplySummary, ApplyError>`
 - Exact `ApplyHooks` invocation sequence (deterministic testing):
-  1. Cooperative root lock, root identity check, plan digest, approval matrix over all `op_summaries`, and `TwoWayNoBaseline` delete prohibition (unapproved plans never touch the filesystem)
+  1. Cooperative root lock, root identity check, plan digest, approval matrix over all `op_summaries` (`verify_approvals`), then static plan checks (`verify_plan_static`: `TwoWayNoBaseline` deletes/renames always rejected, existing-target overwrites/mode changes rejected unless `allow_two_way_overwrite` with a pinned plan digest); unapproved plans never touch the filesystem
   2. Same-FS `0700` transaction directory setup + `on_transaction_dir_setup()`
   3. Phase 1 checks (all `BaseExpectation`s with sequential same-path simulation, content SHA-256 re-verification, host `readdir` case collisions)
   4. `after_phase1_before_phase2()` (skipped on `--dry-run`)
@@ -202,6 +224,12 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
      - `after_backup_before_mutate(i, action)` (always called, including creations)
      - Execute FD-confined mutation (`0o644`/`0o755` normalized file modes, `0o755` dir mode)
   6. On any Phase-2 error: reverse-order rollback over completed actions (invoking `before_rollback_action(j)` before each restore), returning `ApplyError::Phase2Failed { failed_action_index, cause, rollback }`.
+  7. After the last action the private transaction directory is removed; if that fails, `ApplyError::CleanupFailed { backup_dir, detail }` is returned although Phase 2 completed.
+- **Exit `3` is not one outcome — the CLI distinguishes four classes (inspect before retrying):**
+  1. **Pre-apply error -> host unmodified.** Usage/parse/policy/baseline/tar errors, `Verdict::Error`, `PlanDigestRequired` / `PlanDigestMismatch` / `UnknownApprovalPin`, `BaselineRequired`, `BaseDrift` found in Phase 1, lock/identity/transaction-directory failures. Safe to fix the cause and re-run.
+  2. **`Phase2Failed` -> the host was mutated, then rollback ran.** Inspect `rollback`: `succeeded` (`restored_count` actions reverted, transaction directory removed) or `partial_failure` (`restored_count`, `failed[] { rel_path, reason }`, and `backup_dir_preserved`, the `0700` directory holding the pre-images for manual recovery). Not crash-atomic; do not re-run until the host state is understood.
+  3. **`CleanupFailed` -> Phase 2 completed (the host may have been modified as planned); removing the transaction directory failed.** Cleanup may already have removed part of its contents, so no complete backup is promised. JSON: `phase2_completed: true` and `txn_dir_to_inspect`. Inspect that path manually before retrying.
+  4. **Post-mutation `stdout` write error** (after `apply`, or after `baseline --out` wrote its manifest). The disk write already completed but the summary could not be delivered; `stdout` is unreliable (empty or truncated) and no JSON error object is attempted. The single `stderr` diagnostic states what happened: `phase-2 apply ALREADY MODIFIED the host (plan <hex>, N mutation(s)) ... do not blindly re-run`, `apply completed with 0 host mutations`, `dry-run succeeded (no changes written to the host)`, or `baseline manifest was ALREADY WRITTEN to <path> (sha256 <hex>)`. Do not blindly re-run.
 
 ---
 
@@ -249,19 +277,68 @@ Every entry uses strictly one of four labels:
 Subcommands:
 - `patchseal baseline --to <host-dir> --out <manifest.json> [--policy <file>] [--include-gitignored] [--worktree] [--format text|json]`
 - `patchseal check (--from <sandbox-dir> | --tar <archive.tar|->) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--format text|json]`
-- `patchseal apply (--from <sandbox-dir> | --tar <archive.tar|->) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--expect-plan <sha256>] [--approve <op_digest>...] [--approve-file <json>] [--approve-semantic] [--dry-run] [--format text|json]`
+- `patchseal apply (--from <sandbox-dir> | --tar <archive.tar|->) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--expect-plan <sha256>] [--approve <op_digest>...] [--approve-file <json>] [--approve-semantic] [--allow-two-way-overwrite] [--dry-run] [--format text|json]`
 
 Control-file trust boundary:
 - `--policy`, `--baseline`, and `--approve-file` must NEVER originate inside `--from` (rejected fail-closed with exit `3`).
 - `--approve-file`, `--baseline`, and `baseline --out` are also rejected fail-closed if placed inside `--to` (so transferred deltas cannot overwrite trusted baseline or approval control files); `--policy` inside `--to` is self-protected via `active_policy_rel_path`. Note: canonical path containment prevents accidental in-tree placement, but does not by itself establish independent storage against pre-existing hardlinks or bind mounts created by a privileged host process.
-- `--approve-file <json>` schema v1 (no BOM, no duplicate/unknown keys): optional `schema_version` (`1`), optional `expect_plan_sha256` (hex64), optional `approve_semantic` (bool), optional `approved_ops` (array of hex64), optional `pins` (array of `{ "op_digest": "<hex64>", "reason"?: "..." }`).
+- `--approve-file <json>` schema v1 (no BOM, no duplicate/unknown keys, fail-closed with exit `3`): optional `schema_version` (`1`), optional `expect_plan_sha256` (hex64; must equal `--expect-plan` if both are given), optional `approve_semantic` (bool), optional `approved_ops` (array of hex64), optional `pins` (array of `{ "op_digest": "<hex64>", "reason"?: "..." }`). It cannot carry `allow_two_way_overwrite`; that opt-in exists only as the `--allow-two-way-overwrite` command-line flag.
 
-Exit codes and stream contract:
-- **`baseline`:** Exit `0` on success (writes manifest JSON to `--out`; `--format json` prints `{"schema_version":1,"out":...,"entries":...,"baseline_sha256":...}`), Exit `3` on error.
-- **`check`:** Prints `Report` (text or JSON) to `stdout`; Exit `0` (`Allow`), `1` (`SemanticReview`), `2` (`Quarantine`), `3` (`Error` / CLI / I/O / parse error).
+### 6.1 Exit codes
+
+| Exit | Meaning |
+|---:|---|
+| `0` | `Allow` / success (`baseline` written, `check` allow, `apply` applied or dry run passed) |
+| `1` | `SemanticReview`: approval required, nothing applied |
+| `2` | `Quarantine`: approval required, nothing applied |
+| `3` | `Error` verdict, CLI / I/O / parse errors, apply errors (four classes, see section 3.7), stdout write failures |
+
+### 6.2 Output classes (`stdout` is machine-readable only; `stderr` carries diagnostics)
+
+Every JSON object below carries `"schema_version": 1` and is pretty-printed with a trailing newline; unknown fields are not allowed (`additionalProperties: false`). Machine-readable schemas (JSON Schema Draft 2020-12) live in `docs/schemas/`:
+
+| # | Output class | Produced by | Exit | Schema |
+|---:|---|---|---|---|
+| 1 | `baseline` summary `{schema_version, out, entries, baseline_sha256}` (the manifest file itself is written to `--out`; its own format is the `BaselineManifest` of section 3.2) | `baseline --format json` | `0` | [`baseline.schema.json`](schemas/baseline.schema.json) |
+| 2 | `Report` | `check` (exit `0`/`1`/`2`/`3`); `apply` when approvals are missing (`1` / `2`) or the verdict is `error` (`3`) | `0`-`3` | [`report.schema.json`](schemas/report.schema.json) |
+| 3 | `ApplySummary` (`plan_sha256`, `dry_run`, `applied_actions`, `files_written`, `files_deleted`, `dirs_created`, `dirs_deleted`, `modes_changed`, `renames_applied`, `rollback`) | `apply` success, including `--dry-run` | `0` | [`apply_summary.schema.json`](schemas/apply_summary.schema.json) |
+| 4 | Runtime / apply error object, exactly one of three shapes: `{schema_version, error}`; with `rollback` on `Phase2Failed`; with `phase2_completed: true` and `txn_dir_to_inspect` on `CleanupFailed` | any command with `--format json` when `stdout` is still writable | `3` | [`error.schema.json`](schemas/error.schema.json) |
+| 5 | No JSON: CLI argument parse error (`stderr` only, **empty `stdout`**, even with `--format json`) **or** `stdout` write failure (`stderr` diagnostic; `stdout` unreliable, may be empty or truncated) | all commands | `3` | n/a |
+
+Per command:
+- **`baseline`:** exit `0` writes the manifest atomically to `--out` and prints class 1 (text mode: one `baseline written: ...` line). Errors: class 4 / 5, exit `3`.
+- **`check`:** prints a `Report` (class 2) to `stdout` and exits with `verdict.exit_code()`: `0` / `1` / `2` / `3`. Errors before a `Report` exists (e.g. malformed tar, bad policy) print a diagnostic on `stderr` and, in JSON mode, a class-4 object; exit `3`.
 - **`apply`:**
-  - If all required approvals are satisfied (or verdict is `Allow`) and apply (or `--dry-run`) succeeds: prints `ApplySummary` (text or JSON) to `stdout` and exits **`0`**.
-  - If approvals are missing: prints `Report` (text or JSON) to `stdout`, concise digest-only diagnostic (without raw untrusted paths) to `stderr`, and exits with the report exit code (`1` for unapproved `SemanticReview`, `2` for unapproved `Quarantine`).
-  - If evaluation yields `Verdict::Error`: prints `Report` (text or JSON) to `stdout`, diagnostic to `stderr`, and exits **`3`**.
-  - If `--expect-plan` mismatches, or an unknown pin / base drift / apply / runtime error occurs: prints diagnostic to `stderr` (and `{"schema_version":1,"error":...}` to `stdout` when `--format json`) and exits **`3`**.
-- `stdout` carries only structured report/summary output; `stderr` carries diagnostics and error messages.
+  - All required approvals satisfied (or `Allow`) and apply (or `--dry-run`) succeeds: `ApplySummary` (class 3), exit `0`. `--dry-run` reports counters only; use `check` for the per-path preview (section 2.1).
+  - Approvals missing: `Report` (class 2) on `stdout`, a concise digest-only diagnostic (no raw untrusted paths) on `stderr`, exit `1` (unapproved `SemanticReview`) or `2` (unapproved `Quarantine`); the mixed-verdict precedence of section 2.2 decides which.
+  - Evaluation yields `Verdict::Error`: `Report` on `stdout`, diagnostic on `stderr`, exit `3`.
+  - `--expect-plan` mismatch, unknown pin, `PlanDigestRequired`, `BaselineRequired`, base drift, or any other apply/runtime error: diagnostic on `stderr` (and a class-4 object on `stdout` with `--format json`), exit `3`. `Phase2Failed` and `CleanupFailed` additionally print the rollback / transaction-directory details on `stderr` and in the JSON object (section 3.7).
+- With `--format text`, runtime/apply errors (class 4 conditions) are a single escaped `error: ...` line (plus detail lines) on `stderr` only; `stdout` stays empty. A `Verdict::Error` evaluation still prints its text `Report` on `stdout`.
+
+### 6.3 Safe shell integration
+
+Branch on the exit code first; parse `stdout` only for exit `0`-`2` and only if it is non-empty valid JSON; treat exit `3` as "inspect `stderr` and the JSON error object, never blindly re-run `apply`":
+
+```sh
+out=$(patchseal apply --from "$SANDBOX" --to "$HOST" --baseline "$BASE" \
+        --expect-plan "$PLAN" --format json 2>apply.err)
+rc=$?
+case $rc in
+  0) printf '%s' "$out" | jq -e '.schema_version == 1 and has("files_written")' >/dev/null \
+       || echo "applied, but stdout unreadable: see apply.err" >&2 ;;
+  1|2) printf '%s' "$out" | jq -r '.operations[] | select(.verdict != "allow") | .op_digest' ;;  # review, then re-run with approvals
+  3) if [ -z "$out" ] || ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+       # empty/truncated stdout: argument parse error, or the write failed AFTER the host was touched
+       cat apply.err >&2   # look for ALREADY MODIFIED / 0 host mutations / dry-run succeeded / ALREADY WRITTEN
+     else
+       printf '%s' "$out" | jq -r 'if has("rollback") then "phase 2 failed, rollback: \(.rollback.status)"
+                                   elif .phase2_completed then "cleanup failed, inspect: \(.txn_dir_to_inspect)"
+                                   elif has("error") then "error: \(.error)"
+                                   else "verdict error (see report)" end' >&2
+     fi
+     exit 3 ;;
+esac
+exit "$rc"
+```
+
+Rules of thumb: pin `--expect-plan` (from the reviewed `check` JSON `plan_sha256`) for every `apply` that needs approval; never retry after a `ALREADY MODIFIED` / `ALREADY WRITTEN` diagnostic or a `rollback` / `phase2_completed` object without inspecting the host first.

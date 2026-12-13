@@ -87,7 +87,12 @@ v0.1 refuses `defaults.reject_symlinks = false`.
    points; strict mode for agent-instruction files; ELF/PE/Mach-O magic.
 7. **Sealed plan**: `plan_sha256` and per-operation `op_digest` bind policy, scope, host references, and
    every operation; approvals are pins on those digests. A non-approvable operation or a truncated
-   findings list forces `Verdict::Error` and no plan is emitted.
+   findings list forces `Verdict::Error` and no plan is emitted. Parsing failures are classified by
+   what failed: malformed input or control data (tar structure, paths, symlinks, limits,
+   `.patchseal.toml`, baseline, `--approve-file`, agent-instruction encoding) is a non-approvable
+   `Error`; an unparseable supported project manifest or build script is `Quarantine` (approvable,
+   never `Allow`); a parseable manifest edit that is not positively proven benign is
+   `SemanticReview` or `Quarantine`.
 8. **Two-phase apply** (§4 and §5).
 
 ## 4. Concurrency and TOCTOU: honest limits
@@ -111,7 +116,7 @@ v0.1 refuses `defaults.reject_symlinks = false`.
   sequential same-path simulation), then re-verified immediately before each individual mutation in phase 2.
 - **Best-effort rollback.** If a phase-2 action fails, completed actions are reverted in reverse order from the
   backup directory. If rollback itself partially fails, the backup directory is kept and the failure is
-  reported (`Phase2Failed` with the rollback status).
+  reported (`Phase2Failed` with the rollback status `succeeded` or `partial_failure`).
 
 What it does **not** guarantee:
 
@@ -128,14 +133,35 @@ What it does **not** guarantee:
 - **Source-side races.** A sandbox that is still running while it is scanned can change between reads.
   Directory scans detect instability (`SourceUnstable`) and declared digests are re-verified against
   content, but a running agent is best stopped before gating.
+- **Two-way syncs have no session drift protection.** Without a `BaselineManifest`, the expected host
+  state is the live host at evaluation time, not the state the agent started from. See §5.
+
+### Exit code `3` is not "nothing was written"
+
+The CLI maps every failure that is not an approval request to exit `3`. It covers four different
+situations; the host state differs between them, so read `stderr` (or the JSON error object) before
+retrying:
+
+1. **Pre-apply errors** (`Verdict::Error`, invalid arguments or control files, `--expect-plan`
+   mismatch, unknown `--approve` pin, base drift, phase-1 precondition failures): the host is
+   untouched.
+2. **Phase-2 I/O errors**: a mutation failed after earlier ones succeeded. The error reports the
+   rollback status (`succeeded`, or `partial_failure` with the kept backup directory and every
+   failed rollback step). After `partial_failure` the host may be partially changed.
+3. **`CleanupFailed`**: phase 2 completed and the host was modified as planned, but the transaction
+   directory could not be removed. The error names `txn_dir_to_inspect`; inspect it manually.
+4. **Post-mutation `stdout` write errors** after `apply` or `baseline --out` (for example a closed
+   pipe): the writes already landed, and `stdout` may be empty or truncated. The CLI reports this
+   once on `stderr` and never retries the broken stream; inspect `stderr` before re-running.
 
 ## 5. Live apply context revalidation
 
 A plan is evaluated at one moment and applied at another. `ApplyPlan` therefore seals the context it
 was judged in, and `ApplyRoot` revalidates all of it **under the root lock** before the first mutation:
 
-- the evaluation **root identity** (`st_dev`, `st_ino`), so a plan cannot be replayed against another
-  directory;
+- the evaluation **root identity** (`st_dev`, `st_ino`), sealed in memory inside the `ApplyPlan` and
+  re-verified under the lock, so a plan cannot be replayed against another directory. It is *not*
+  hashed into `plan_sha256`;
 - the sealed policy **limits**;
 - the active policy **provenance**: workspace-relative policy path, policy file SHA-256, and the external
   `--policy` path when used (a policy edited between check and apply is refused);
@@ -145,10 +171,38 @@ was judged in, and `ApplyRoot` revalidates all of it **under the root lock** bef
   that justified case-collision and `ReplaceDir` decisions);
 - all per-action `BaseExpectation`s (file hash and normalized mode, directory, absence).
 
-Any approval is also checked against the sealed per-operation summaries: `--approve` and
-`--approve-semantic` without `--expect-plan` fail with `PlanDigestRequired`, an `--approve <op_digest>` that
-matches no operation fails with `UnknownApprovalPin`, and `Verdict::Error` operations can never be approved.
-Under a two-way (baseline-less) sync every destructive action is refused.
+Approvals are checked against the sealed per-operation summaries, using one matrix:
+
+| Verdict (exit) | What `apply` accepts |
+|---|---|
+| `Allow` (`0`) | No policy approval; `--expect-plan` is optional (verified when given). Under a two-way sync, modifying existing files still needs `--baseline`, or `--allow-two-way-overwrite` plus a plan digest |
+| `SemanticReview` (`1`) | `--approve-semantic` plus a plan digest (`--expect-plan` or `expect_plan_sha256` in `--approve-file`); **or** `--approve <op_digest>` plus a plan digest; **or** a host `[[approved_pins]]` entry |
+| `Quarantine` (`2`) | `--approve <op_digest>` (or `approved_ops`/`pins` in `--approve-file`) plus a plan digest for each quarantined operation; **or** a host `[[approved_pins]]` entry. `--approve-semantic` never approves it |
+| `Error` (`3`) | Never approvable; no `ApplyPlan` exists |
+
+`--approve` and `--approve-semantic` without a plan digest fail with `PlanDigestRequired`, and an
+`--approve <op_digest>` that matches no operation fails with `UnknownApprovalPin`.
+
+`[[approved_pins]]` in the host's `.patchseal.toml` are bound to one `op_digest` (path, kind,
+pre-image, post-image), **not** to `plan_sha256`. They therefore stay valid across changing plans and
+unrelated sibling files, and only `apply` honours them: `check` still reports the unapproved verdict
+and exit code. A pin is revoked by removing it from `.patchseal.toml`; that changes `policy_sha256`
+and so invalidates every previously sealed plan. The active policy is always read from the host, and
+any delta that touches `.patchseal.toml` is itself quarantined, so a delta cannot grant itself pins.
+
+Two-way (baseline-less) sync, `SyncMode::TwoWayNoBaseline`, has no pre-session reference: the
+expected host state is the live host at evaluation time, so session drift protection is absent.
+
+- Deletions and renames are **always** refused (`BaselineRequired`), also with approvals.
+- Overwriting an existing file or changing its mode is refused by default, even for `Allow`
+  operations. It requires the explicit opt-in `--allow-two-way-overwrite` (library:
+  `ApprovalSet::allow_two_way_overwrite`) **and** a plan digest; a real apply prints a `stderr`
+  warning. The opt-in approves no `SemanticReview` or `Quarantine` operation by itself.
+- Purely new files and directories can still be created.
+
+The CLI `apply` re-reads the inputs and re-evaluates them. Without `--expect-plan`, the
+`BaseExpectation`s protect only against drift *during that `apply` run*, not between a separate
+`check` and a later `apply`; pin the reviewed `plan_sha256` to apply exactly what was reviewed.
 
 ## 6. B01–B33 bypass matrix
 

@@ -1,10 +1,36 @@
 //! Two-phase apply executor with Phase-1 precondition verification, Phase-2 re-verification,
 //! same-filesystem `0700` backup directory, and reverse-order rollback.
+//!
+//! Execution order (see [`ApplyHooks`] for the observable hook sequence):
+//!
+//! 1. Acquire the cooperative root lock (held for the whole call) and verify root identity.
+//! 2. Verify the sealed plan: `plan_sha256` pinning, the strict approval matrix over **every**
+//!    sealed operation summary, the `TwoWayNoBaseline` delete prohibition, and that no action
+//!    carries a [`BaseExpectation::Unchecked`] or an unsupported expectation kind.
+//! 3. Create the private same-filesystem transaction directory (or, for `--dry-run`, only prove
+//!    that it could be placed) and invoke `on_transaction_dir_setup()`.
+//! 4. Phase 1: verify every `BaseExpectation` against the live host on first touch of a path and
+//!    against a sequential virtual overlay for later actions on the same path; check host
+//!    case-fold collisions and symlinked parents; re-verify root identity.
+//! 5. Phase 2: per action, re-verify against the live host, back up replaced/deleted content into
+//!    the transaction directory, mutate through FD-confined primitives, and record an undo entry.
+//!    Any failure triggers best-effort reverse-order rollback; the transaction directory is
+//!    preserved whenever rollback could not restore every target.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::apply::platform::{self, TxnDir};
 use crate::apply::root::ApplyRoot;
-use crate::error::ApplyError;
-use crate::report::{ApplyPlan, ApplySummary, PlannedAction};
-use crate::types::ApprovalSet;
+use crate::error::{ApplyError, GateError, escape_raw_bytes};
+use crate::report::{
+    ApplyPlan, ApplySummary, PlannedAction, PlannedActionKind, RollbackFailure, RollbackStatus,
+    Verdict,
+};
+use crate::types::{
+    ApprovalSet, BaseEntryKind, BaseExpectation, BaseFile, BaseMeta, ContentSource, DirEntryMeta,
+    DirTarget, Limits, RelPath, SyncMode, encode_hex, normalize_file_mode, sha256_bytes,
+};
 
 /// Fault injection signal returned by [`ApplyHooks`] in deterministic concurrency/rollback tests.
 #[doc(hidden)]
@@ -29,6 +55,11 @@ pub enum ApplyHookFault {
 ///    - `after_backup_before_mutate(i, action)` (always called, including creations)
 ///    - Execute mutation
 /// 5. On failure, for each reverted action `j`: `before_rollback_action(j)` -> restore
+///
+/// The plan digest and approval matrix are verified before the transaction directory is created,
+/// so unapproved plans never touch the filesystem. `on_transaction_dir_setup()` is also invoked
+/// for `--dry-run` (after proving same-filesystem placement), whereas
+/// `after_phase1_before_phase2()` and later hooks only run when mutations are performed.
 ///
 /// Hooks cannot bypass Phase-1 validation, `plan_sha256` verification, approval checks, or
 /// FD-relative path confinement.
@@ -73,6 +104,9 @@ struct NoopHooks;
 impl ApplyHooks for NoopHooks {}
 
 /// Applies a sealed [`ApplyPlan`] onto `root` using two-phase verification and backup rollback.
+///
+/// With `dry_run == true`, every Phase-1 check runs (including same-filesystem transaction
+/// directory placement) but nothing is created or mutated on disk.
 pub fn apply(
     root: &ApplyRoot,
     plan: &ApplyPlan,
@@ -85,13 +119,2202 @@ pub fn apply(
 /// Internal/test entrypoint allowing deterministic barrier and fault-injection hooks.
 #[doc(hidden)]
 pub fn apply_with_hooks(
-    _root: &ApplyRoot,
-    _plan: &ApplyPlan,
-    _approvals: &ApprovalSet,
-    _dry_run: bool,
-    _hooks: &dyn ApplyHooks,
+    root: &ApplyRoot,
+    plan: &ApplyPlan,
+    approvals: &ApprovalSet,
+    dry_run: bool,
+    hooks: &dyn ApplyHooks,
 ) -> Result<ApplySummary, ApplyError> {
-    Err(ApplyError::UnsupportedPlatformPrimitive(
-        "apply::apply_with_hooks is not yet implemented".to_owned(),
-    ))
+    // Step 1: cooperative root lock (held until return) and root identity.
+    let _lock = root.acquire_lock()?;
+    root.verify_identity()?;
+
+    // Step 2: sealed plan digest, approval matrix, and static plan constraints.
+    verify_approvals(plan, approvals)?;
+    verify_plan_static(plan)?;
+    let budget = Budget::new();
+
+    // Step 3: same-filesystem transaction directory.
+    let txn = if dry_run {
+        platform::probe_txn_parent_same_fs(root.safe_dir(), root.root_path())?;
+        None
+    } else {
+        Some(platform::create_txn_dir_same_fs(
+            root.safe_dir(),
+            root.root_path(),
+        )?)
+    };
+
+    // Step 4: Phase 1 with sequential same-path simulation.
+    let prepared = hooks
+        .on_transaction_dir_setup()
+        .map_err(hook_error)
+        .and_then(|()| phase1(root, plan, &budget))
+        .and_then(|()| root.verify_identity());
+    if let Err(err) = prepared {
+        discard_txn(txn.as_ref());
+        return Err(err);
+    }
+    let summary = summarize(plan, dry_run);
+    let Some(txn) = txn else {
+        return Ok(summary);
+    };
+    if let Err(fault) = hooks.after_phase1_before_phase2() {
+        discard_txn(Some(&txn));
+        return Err(hook_error(fault));
+    }
+
+    // Step 5: Phase 2 with re-verification, backup, and reverse-order rollback.
+    let engine = Phase2 {
+        root,
+        txn: &txn,
+        hooks,
+        budget: &budget,
+    };
+    let mut completed: Vec<UndoEntry> = Vec::new();
+    for (idx, action) in plan.actions().iter().enumerate() {
+        if let Err(cause) = engine.execute_action(idx, action, &mut completed) {
+            let rollback = engine.run_rollback(completed);
+            return Err(ApplyError::Phase2Failed {
+                failed_action_index: idx,
+                cause: Box::new(cause),
+                rollback,
+            });
+        }
+    }
+    platform::remove_txn_dir(&txn).map_err(|detail| ApplyError::CleanupFailed {
+        backup_dir: txn.path().to_path_buf(),
+        detail,
+    })?;
+    Ok(summary)
+}
+
+// ----------------------------------------------------------------------------------------------
+// Shared helpers
+// ----------------------------------------------------------------------------------------------
+
+/// Host read/list budgets used during apply verification (the sealed plan does not carry the
+/// evaluating policy's limits, so the conservative defaults apply; larger files fail closed).
+struct Budget {
+    max_file_bytes: u64,
+    max_scan_entries: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        let limits = Limits::default();
+        Self {
+            max_file_bytes: limits.max_file_bytes,
+            max_scan_entries: limits.max_scan_entries,
+        }
+    }
+}
+
+fn display(rel: &RelPath) -> String {
+    escape_raw_bytes(rel.as_str().as_bytes())
+}
+
+fn drift(rel: &RelPath, detail: impl Into<String>) -> ApplyError {
+    ApplyError::BaseDrift {
+        rel_path: display(rel),
+        detail: detail.into(),
+    }
+}
+
+/// Maps snapshot-layer errors onto apply semantics for `rel`.
+fn map_gate(err: GateError, rel: &RelPath) -> ApplyError {
+    match err {
+        GateError::SymlinkTraversal(_) => ApplyError::SymlinkEscape {
+            rel_path: display(rel),
+        },
+        GateError::SourceUnstable(detail) => drift(rel, detail),
+        other => ApplyError::Gate(other),
+    }
+}
+
+fn hook_error(fault: ApplyHookFault) -> ApplyError {
+    match fault {
+        ApplyHookFault::InjectIoError(msg) => {
+            ApplyError::io(msg.clone(), std::io::Error::other(msg))
+        }
+        ApplyHookFault::InjectCrossDevice => ApplyError::CrossDeviceTransactionDir {
+            detail: "injected cross-device (EXDEV) transaction directory fault".to_owned(),
+        },
+    }
+}
+
+fn kind_label(kind: BaseEntryKind) -> &'static str {
+    match kind {
+        BaseEntryKind::File => "regular file",
+        BaseEntryKind::Dir => "directory",
+        BaseEntryKind::Symlink => "symlink",
+        BaseEntryKind::Special(special) => special.as_str(),
+    }
+}
+
+const fn action_label(kind: &PlannedActionKind) -> &'static str {
+    match kind {
+        PlannedActionKind::DeleteFile { .. } => "delete_file",
+        PlannedActionKind::DeleteSymlink { .. } => "delete_symlink",
+        PlannedActionKind::DeleteDir { .. } => "delete_dir",
+        PlannedActionKind::CreateDir { .. } => "create_dir",
+        PlannedActionKind::WriteFile { .. } => "write_file",
+        PlannedActionKind::SetMode { .. } => "set_mode",
+        PlannedActionKind::Rename { .. } => "rename",
+    }
+}
+
+fn backup_name(idx: usize) -> String {
+    format!("b{idx}")
+}
+
+fn temp_name(idx: usize) -> String {
+    format!("t{idx}")
+}
+
+/// Best-effort removal of a transaction directory that never received any backup content.
+fn discard_txn(txn: Option<&TxnDir>) {
+    if let Some(txn) = txn {
+        let _ = platform::remove_txn_dir(txn);
+    }
+}
+
+/// Re-reads frozen content and re-verifies its digest against the sealed action.
+fn verify_content<'a>(
+    content: &'a ContentSource,
+    sha256: &[u8; 32],
+    rel: &RelPath,
+) -> Result<Cow<'a, [u8]>, ApplyError> {
+    let bytes = content.read_bytes(content.len())?;
+    if sha256_bytes(&bytes) != *sha256 {
+        return Err(ApplyError::Gate(GateError::SourceUnstable(format!(
+            "content digest of '{}' no longer matches the sealed plan",
+            display(rel)
+        ))));
+    }
+    Ok(bytes)
+}
+
+/// Computes the (would-be) summary counters of a fully applied plan.
+fn summarize(plan: &ApplyPlan, dry_run: bool) -> ApplySummary {
+    let mut summary = ApplySummary {
+        plan_sha256: plan.plan_sha256(),
+        dry_run,
+        applied_actions: plan.actions().len(),
+        files_written: 0,
+        files_deleted: 0,
+        dirs_created: 0,
+        dirs_deleted: 0,
+        modes_changed: 0,
+        renames_applied: 0,
+        rollback: RollbackStatus::NotNeeded,
+    };
+    for action in plan.actions() {
+        match &action.kind {
+            PlannedActionKind::DeleteFile { .. } | PlannedActionKind::DeleteSymlink { .. } => {
+                summary.files_deleted += 1;
+            }
+            PlannedActionKind::DeleteDir { .. } => summary.dirs_deleted += 1,
+            PlannedActionKind::CreateDir { expected, .. } => {
+                if *expected == BaseExpectation::MustNotExist {
+                    summary.dirs_created += 1;
+                }
+            }
+            PlannedActionKind::WriteFile { .. } => summary.files_written += 1,
+            PlannedActionKind::SetMode { .. } => summary.modes_changed += 1,
+            PlannedActionKind::Rename { .. } => summary.renames_applied += 1,
+        }
+    }
+    summary
+}
+
+// ----------------------------------------------------------------------------------------------
+// Step 2: approvals and static plan constraints
+// ----------------------------------------------------------------------------------------------
+
+/// Enforces `plan_sha256` pinning and the strict approval matrix over every sealed operation.
+fn verify_approvals(plan: &ApplyPlan, approvals: &ApprovalSet) -> Result<(), ApplyError> {
+    let plan_sha256 = plan.plan_sha256();
+    if (approvals.approve_semantic || !approvals.approved_ops.is_empty())
+        && approvals.expect_plan_sha256.is_none()
+    {
+        return Err(ApplyError::PlanDigestRequired);
+    }
+    if let Some(expected) = approvals.expect_plan_sha256
+        && expected != plan_sha256
+    {
+        return Err(ApplyError::PlanDigestMismatch {
+            expected: encode_hex(&expected),
+            actual: encode_hex(&plan_sha256),
+        });
+    }
+    let known: BTreeSet<[u8; 32]> = plan.op_summaries().iter().map(|op| op.op_digest).collect();
+    if let Some(pin) = approvals
+        .approved_ops
+        .iter()
+        .find(|pin| !known.contains(*pin))
+    {
+        return Err(ApplyError::UnknownApprovalPin {
+            op_digest: encode_hex(pin),
+        });
+    }
+    if plan.verdict() == Verdict::Error {
+        return Err(ApplyError::NotApprovable {
+            rel_path: String::new(),
+            reason: "plan verdict is non-approvable Error".to_owned(),
+        });
+    }
+    let policy_pins: BTreeSet<[u8; 32]> = plan.policy_approved_ops().iter().copied().collect();
+    for op in plan.op_summaries() {
+        let pinned =
+            approvals.approved_ops.contains(&op.op_digest) || policy_pins.contains(&op.op_digest);
+        if !op.approvable || op.verdict == Verdict::Error {
+            return Err(ApplyError::NotApprovable {
+                rel_path: op.rel_path.clone(),
+                reason: "verdict is non-approvable Error".to_owned(),
+            });
+        }
+        if op.verdict == Verdict::Quarantine && !pinned {
+            return Err(ApplyError::ApprovalRequired {
+                rel_path: op.rel_path.clone(),
+                op_digest: encode_hex(&op.op_digest),
+                tier: op.tier.as_str().to_owned(),
+            });
+        }
+        if op.verdict == Verdict::SemanticReview && !(approvals.approve_semantic || pinned) {
+            return Err(ApplyError::SemanticApprovalRequired {
+                plan_sha256: encode_hex(&plan_sha256),
+            });
+        }
+    }
+    // Defense in depth: every physical action must belong to an approved sealed operation.
+    for action in plan.actions() {
+        let rel = action.kind.primary_path();
+        if !action.approvable || action.verdict == Verdict::Error {
+            return Err(ApplyError::NotApprovable {
+                rel_path: display(rel),
+                reason: "action belongs to a non-approvable operation".to_owned(),
+            });
+        }
+        if !known.contains(&action.op_digest) {
+            return Err(ApplyError::NotApprovable {
+                rel_path: display(rel),
+                reason: "action is not bound to a sealed operation summary".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Enforces plan constraints that do not depend on host state.
+fn verify_plan_static(plan: &ApplyPlan) -> Result<(), ApplyError> {
+    if plan.sync_mode() == SyncMode::TwoWayNoBaseline
+        && plan.actions().iter().any(|a| a.kind.is_delete())
+    {
+        return Err(ApplyError::Gate(GateError::BaselineRequired(
+            "deletions require a complete BaselineManifest (three-way sync)".to_owned(),
+        )));
+    }
+    for action in plan.actions() {
+        let checks: Vec<(&RelPath, &BaseExpectation, &[ExpKind])> = match &action.kind {
+            PlannedActionKind::DeleteFile { rel_path, expected } => {
+                vec![(rel_path, expected, &[ExpKind::File])]
+            }
+            PlannedActionKind::DeleteSymlink { rel_path, expected } => {
+                vec![(rel_path, expected, &[ExpKind::Symlink])]
+            }
+            PlannedActionKind::DeleteDir { rel_path, expected } => {
+                vec![(rel_path, expected, &[ExpKind::Dir])]
+            }
+            PlannedActionKind::CreateDir { rel_path, expected } => {
+                vec![(rel_path, expected, &[ExpKind::Absent, ExpKind::Dir])]
+            }
+            PlannedActionKind::WriteFile {
+                rel_path, expected, ..
+            } => vec![(rel_path, expected, &[ExpKind::Absent, ExpKind::File])],
+            PlannedActionKind::SetMode {
+                rel_path, expected, ..
+            } => vec![(rel_path, expected, &[ExpKind::File])],
+            PlannedActionKind::Rename {
+                from,
+                to,
+                expected_from,
+                expected_to,
+            } => {
+                if from.fold_key() == to.fold_key() {
+                    return Err(ApplyError::NotApprovable {
+                        rel_path: display(to),
+                        reason: "rename source and destination fold to the same path".to_owned(),
+                    });
+                }
+                vec![
+                    (from, expected_from, &[ExpKind::File]),
+                    (to, expected_to, &[ExpKind::Absent, ExpKind::File]),
+                ]
+            }
+        };
+        for (rel, expected, allowed) in checks {
+            let kind = match expected {
+                BaseExpectation::Unchecked => {
+                    return Err(ApplyError::UncheckedExpectationForbidden {
+                        rel_path: display(rel),
+                    });
+                }
+                BaseExpectation::MustNotExist => ExpKind::Absent,
+                BaseExpectation::MustMatchFile { .. } => ExpKind::File,
+                BaseExpectation::MustMatchSymlink { .. } => ExpKind::Symlink,
+                BaseExpectation::MustBeDir => ExpKind::Dir,
+            };
+            if !allowed.contains(&kind) {
+                return Err(ApplyError::NotApprovable {
+                    rel_path: display(rel),
+                    reason: format!(
+                        "unsupported base expectation for {} in v0.1",
+                        action_label(&action.kind)
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Coarse expectation kind used for static plan validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpKind {
+    Absent,
+    File,
+    Symlink,
+    Dir,
+}
+
+// ----------------------------------------------------------------------------------------------
+// Live host observation (shared by Phase 1 and Phase 2)
+// ----------------------------------------------------------------------------------------------
+
+/// Live host state observed while verifying an expectation.
+struct Observed {
+    meta: Option<BaseMeta>,
+    file: Option<BaseFile>,
+}
+
+/// Verifies `expected` against the live host entry at `rel` (never following symlinks).
+fn check_expectation_live(
+    root: &ApplyRoot,
+    rel: &RelPath,
+    expected: &BaseExpectation,
+    budget: &Budget,
+) -> Result<Observed, ApplyError> {
+    let sd = root.safe_dir();
+    let meta = sd.lstat_rel(rel).map_err(|err| map_gate(err, rel))?;
+    let found = |meta: Option<BaseMeta>| meta.map_or("no entry", |m| kind_label(m.kind));
+    match expected {
+        BaseExpectation::Unchecked => Err(ApplyError::UncheckedExpectationForbidden {
+            rel_path: display(rel),
+        }),
+        BaseExpectation::MustNotExist => match meta {
+            None => Ok(Observed {
+                meta: None,
+                file: None,
+            }),
+            Some(m) => Err(drift(
+                rel,
+                format!("expected no entry, found {}", kind_label(m.kind)),
+            )),
+        },
+        BaseExpectation::MustBeDir => match meta {
+            Some(m) if m.kind == BaseEntryKind::Dir => Ok(Observed {
+                meta: Some(m),
+                file: None,
+            }),
+            other => Err(drift(
+                rel,
+                format!("expected directory, found {}", found(other)),
+            )),
+        },
+        BaseExpectation::MustMatchSymlink { target } => match meta {
+            Some(m) if m.kind == BaseEntryKind::Symlink => {
+                let actual = sd.read_link_rel(rel).map_err(|err| map_gate(err, rel))?;
+                if actual.as_deref() == Some(target.as_slice()) {
+                    Ok(Observed {
+                        meta: Some(m),
+                        file: None,
+                    })
+                } else {
+                    Err(drift(rel, "symlink target differs from expectation"))
+                }
+            }
+            other => Err(drift(
+                rel,
+                format!("expected symlink, found {}", found(other)),
+            )),
+        },
+        BaseExpectation::MustMatchFile { sha256, mode } => match meta {
+            Some(m) if m.kind == BaseEntryKind::File => {
+                let file = sd
+                    .read_file_verified(rel, budget.max_file_bytes)
+                    .map_err(|err| map_gate(err, rel))?
+                    .ok_or_else(|| drift(rel, "file vanished during verification"))?;
+                if file.sha256 != *sha256 {
+                    return Err(drift(rel, "file content digest differs from expectation"));
+                }
+                if normalize_file_mode(file.meta.mode) != normalize_file_mode(*mode) {
+                    return Err(drift(rel, "file mode differs from expectation"));
+                }
+                Ok(Observed {
+                    meta: Some(file.meta),
+                    file: Some(file),
+                })
+            }
+            other => Err(drift(
+                rel,
+                format!("expected regular file, found {}", found(other)),
+            )),
+        },
+    }
+}
+
+/// Verifies that the live parent of `rel` is a real directory (no symlink on any component).
+fn check_parent_live(root: &ApplyRoot, rel: &RelPath) -> Result<(), ApplyError> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    match root
+        .safe_dir()
+        .lstat_rel(&parent)
+        .map_err(|err| map_gate(err, rel))?
+    {
+        Some(m) if m.kind == BaseEntryKind::Dir => Ok(()),
+        Some(m) if m.kind == BaseEntryKind::Symlink => Err(ApplyError::SymlinkEscape {
+            rel_path: display(rel),
+        }),
+        Some(m) => Err(drift(
+            rel,
+            format!("parent is a {}, not a directory", kind_label(m.kind)),
+        )),
+        None => Err(drift(rel, "parent directory is missing")),
+    }
+}
+
+/// Lists a live host directory for case-fold collision checks.
+fn host_listing(
+    root: &ApplyRoot,
+    dir: &DirTarget,
+    budget: &Budget,
+    rel: &RelPath,
+) -> Result<Vec<DirEntryMeta>, ApplyError> {
+    root.safe_dir()
+        .list_dir_rel(dir, budget.max_scan_entries)
+        .map_err(|err| map_gate(err, rel))
+}
+
+/// Returns a colliding host entry: same folded name as `rel`'s leaf but different raw bytes,
+/// unless that exact entry was removed earlier in the simulated plan.
+fn find_case_collision(
+    entries: &[DirEntryMeta],
+    rel: &RelPath,
+    sim: Option<&BTreeMap<String, SimEntry>>,
+) -> Option<ApplyError> {
+    let leaf = rel.file_name().as_bytes();
+    let folded = rel.folded_file_name();
+    for entry in entries {
+        if entry.fold_name.as_deref() != Some(folded) || entry.name.as_bytes() == leaf {
+            continue;
+        }
+        let removed_earlier = sim.and_then(|s| s.get(rel.fold_key())).is_some_and(|e| {
+            e.node == SimNode::Absent && e.leaf.as_bytes() == entry.name.as_bytes()
+        });
+        if removed_earlier {
+            continue;
+        }
+        let existing = match rel.parent() {
+            Some(parent) => {
+                let mut raw = parent.as_str().as_bytes().to_vec();
+                raw.push(b'/');
+                raw.extend_from_slice(entry.name.as_bytes());
+                escape_raw_bytes(&raw)
+            }
+            None => escape_raw_bytes(entry.name.as_bytes()),
+        };
+        return Some(ApplyError::CaseCollision {
+            rel_path: display(rel),
+            existing,
+        });
+    }
+    None
+}
+
+// ----------------------------------------------------------------------------------------------
+// Phase 1: sequential verification with a virtual same-path overlay
+// ----------------------------------------------------------------------------------------------
+
+/// Simulated post-state of a path mutated earlier in the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SimNode {
+    Absent,
+    File { sha256: [u8; 32], mode: u32 },
+    Dir,
+}
+
+/// Simulated entry keyed by folded path, remembering the raw leaf name that was touched.
+#[derive(Debug, Clone)]
+struct SimEntry {
+    leaf: String,
+    node: SimNode,
+}
+
+struct Phase1<'a> {
+    root: &'a ApplyRoot,
+    budget: &'a Budget,
+    sim: BTreeMap<String, SimEntry>,
+    listings: BTreeMap<String, Vec<DirEntryMeta>>,
+}
+
+impl Phase1<'_> {
+    fn set(&mut self, rel: &RelPath, node: SimNode) {
+        self.sim.insert(
+            rel.fold_key().to_owned(),
+            SimEntry {
+                leaf: rel.file_name().to_owned(),
+                node,
+            },
+        );
+    }
+
+    fn check_parent(&self, rel: &RelPath) -> Result<(), ApplyError> {
+        let Some(parent) = rel.parent() else {
+            return Ok(());
+        };
+        match self.sim.get(parent.fold_key()).map(|e| &e.node) {
+            Some(SimNode::Dir) => Ok(()),
+            Some(SimNode::Absent) => Err(drift(
+                rel,
+                "parent directory is removed earlier in this plan",
+            )),
+            Some(_) => Err(drift(rel, "parent is not a directory")),
+            None => check_parent_live(self.root, rel),
+        }
+    }
+
+    fn check_expectation(
+        &self,
+        rel: &RelPath,
+        expected: &BaseExpectation,
+    ) -> Result<(), ApplyError> {
+        match self.sim.get(rel.fold_key()) {
+            Some(entry) => check_sim(&entry.node, rel, expected),
+            None => check_expectation_live(self.root, rel, expected, self.budget).map(|_| ()),
+        }
+    }
+
+    /// Cached live listing of `dir` (Phase 1 only; mutations are tracked through `sim`).
+    fn listing(&mut self, dir: &DirTarget, rel: &RelPath) -> Result<&[DirEntryMeta], ApplyError> {
+        let key = dir.as_str().to_owned();
+        if !self.listings.contains_key(&key) {
+            let entries = host_listing(self.root, dir, self.budget, rel)?;
+            self.listings.insert(key.clone(), entries);
+        }
+        Ok(self.listings.get(&key).map_or(&[], Vec::as_slice))
+    }
+
+    fn check_creation(&mut self, rel: &RelPath) -> Result<(), ApplyError> {
+        let dir = rel.parent_dir();
+        let entries = self.listing(&dir, rel)?.to_vec();
+        match find_case_collision(&entries, rel, Some(&self.sim)) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn check_dir_empty(&mut self, rel: &RelPath) -> Result<(), ApplyError> {
+        let dir = DirTarget::Subdir(rel.clone());
+        let entries = self.listing(&dir, rel)?.to_vec();
+        for entry in &entries {
+            let removed = entry.fold_name.as_ref().is_some_and(|fold| {
+                let key = format!("{}/{fold}", rel.fold_key());
+                self.sim
+                    .get(&key)
+                    .is_some_and(|e| e.node == SimNode::Absent)
+            });
+            if !removed {
+                return Err(drift(
+                    rel,
+                    format!(
+                        "directory is not empty (contains '{}')",
+                        escape_raw_bytes(entry.name.as_bytes())
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_action(&mut self, action: &PlannedAction) -> Result<(), ApplyError> {
+        match &action.kind {
+            PlannedActionKind::DeleteFile { rel_path, expected }
+            | PlannedActionKind::DeleteSymlink { rel_path, expected } => {
+                self.check_parent(rel_path)?;
+                self.check_expectation(rel_path, expected)?;
+                self.set(rel_path, SimNode::Absent);
+            }
+            PlannedActionKind::DeleteDir { rel_path, expected } => {
+                self.check_parent(rel_path)?;
+                self.check_expectation(rel_path, expected)?;
+                self.check_dir_empty(rel_path)?;
+                self.set(rel_path, SimNode::Absent);
+            }
+            PlannedActionKind::CreateDir { rel_path, expected } => {
+                self.check_parent(rel_path)?;
+                if *expected == BaseExpectation::MustNotExist {
+                    self.check_creation(rel_path)?;
+                }
+                self.check_expectation(rel_path, expected)?;
+                self.set(rel_path, SimNode::Dir);
+            }
+            PlannedActionKind::WriteFile {
+                rel_path,
+                mode,
+                content,
+                sha256,
+                expected,
+            } => {
+                verify_content(content, sha256, rel_path)?;
+                self.check_parent(rel_path)?;
+                if *expected == BaseExpectation::MustNotExist {
+                    self.check_creation(rel_path)?;
+                }
+                self.check_expectation(rel_path, expected)?;
+                self.set(
+                    rel_path,
+                    SimNode::File {
+                        sha256: *sha256,
+                        mode: normalize_file_mode(*mode),
+                    },
+                );
+            }
+            PlannedActionKind::SetMode {
+                rel_path,
+                new_mode,
+                expected,
+                ..
+            } => {
+                self.check_parent(rel_path)?;
+                self.check_expectation(rel_path, expected)?;
+                let BaseExpectation::MustMatchFile { sha256, .. } = expected else {
+                    return Err(drift(rel_path, "mode change requires a file expectation"));
+                };
+                self.set(
+                    rel_path,
+                    SimNode::File {
+                        sha256: *sha256,
+                        mode: normalize_file_mode(*new_mode),
+                    },
+                );
+            }
+            PlannedActionKind::Rename {
+                from,
+                to,
+                expected_from,
+                expected_to,
+            } => {
+                self.check_parent(from)?;
+                self.check_expectation(from, expected_from)?;
+                self.check_parent(to)?;
+                if *expected_to == BaseExpectation::MustNotExist {
+                    self.check_creation(to)?;
+                }
+                self.check_expectation(to, expected_to)?;
+                let BaseExpectation::MustMatchFile { sha256, mode } = expected_from else {
+                    return Err(drift(from, "rename requires a file expectation"));
+                };
+                let moved = SimNode::File {
+                    sha256: *sha256,
+                    mode: normalize_file_mode(*mode),
+                };
+                self.set(from, SimNode::Absent);
+                self.set(to, moved);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verifies an expectation against a simulated post-state.
+fn check_sim(node: &SimNode, rel: &RelPath, expected: &BaseExpectation) -> Result<(), ApplyError> {
+    let ok = match (expected, node) {
+        (BaseExpectation::Unchecked, _) => {
+            return Err(ApplyError::UncheckedExpectationForbidden {
+                rel_path: display(rel),
+            });
+        }
+        (BaseExpectation::MustNotExist, SimNode::Absent)
+        | (BaseExpectation::MustBeDir, SimNode::Dir) => true,
+        (
+            BaseExpectation::MustMatchFile { sha256, mode },
+            SimNode::File {
+                sha256: sim_sha,
+                mode: sim_mode,
+            },
+        ) => sha256 == sim_sha && normalize_file_mode(*mode) == *sim_mode,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(drift(
+            rel,
+            "expectation does not match the state produced by an earlier action in this plan",
+        ))
+    }
+}
+
+/// Phase 1: verifies every action against live host state plus the sequential overlay.
+fn phase1(root: &ApplyRoot, plan: &ApplyPlan, budget: &Budget) -> Result<(), ApplyError> {
+    let mut ctx = Phase1 {
+        root,
+        budget,
+        sim: BTreeMap::new(),
+        listings: BTreeMap::new(),
+    };
+    for action in plan.actions() {
+        ctx.check_action(action)?;
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------
+// Phase 2: re-verify, backup, mutate, and reverse-order rollback
+// ----------------------------------------------------------------------------------------------
+
+/// Exact undo instruction for a completed Phase-2 mutation.
+#[derive(Debug)]
+enum Undo {
+    /// Remove a newly created file (only if it still has the written content).
+    RemoveCreatedFile { rel: RelPath, sha256: [u8; 32] },
+    /// Move the backup of an overwritten file back (only if the written content is unchanged).
+    RestoreOverwrittenFile {
+        rel: RelPath,
+        backup: String,
+        written_sha256: [u8; 32],
+    },
+    /// Move the backup of a deleted file back (`NOREPLACE`).
+    RestoreDeletedFile { rel: RelPath, backup: String },
+    /// Re-create a deleted host symlink with its original raw target.
+    RestoreDeletedSymlink { rel: RelPath, target: Vec<u8> },
+    /// Re-create a deleted directory with its original permission bits.
+    RestoreDeletedDir { rel: RelPath, mode: u32 },
+    /// Remove a newly created (still empty) directory.
+    RemoveCreatedDir { rel: RelPath },
+    /// Restore the previous permission bits (only if content is unchanged).
+    RestoreMode {
+        rel: RelPath,
+        old_mode: u32,
+        sha256: [u8; 32],
+    },
+    /// Move a renamed file back and restore any replaced destination from backup.
+    RevertRename {
+        from: RelPath,
+        to: RelPath,
+        sha256: [u8; 32],
+        to_backup: Option<String>,
+    },
+}
+
+impl Undo {
+    fn rel(&self) -> &RelPath {
+        match self {
+            Self::RemoveCreatedFile { rel, .. }
+            | Self::RestoreOverwrittenFile { rel, .. }
+            | Self::RestoreDeletedFile { rel, .. }
+            | Self::RestoreDeletedSymlink { rel, .. }
+            | Self::RestoreDeletedDir { rel, .. }
+            | Self::RemoveCreatedDir { rel }
+            | Self::RestoreMode { rel, .. } => rel,
+            Self::RevertRename { to, .. } => to,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct UndoEntry {
+    action_index: usize,
+    undo: Undo,
+}
+
+struct Phase2<'a> {
+    root: &'a ApplyRoot,
+    txn: &'a TxnDir,
+    hooks: &'a dyn ApplyHooks,
+    budget: &'a Budget,
+}
+
+impl Phase2<'_> {
+    /// Phase-2 live re-verification: parent confinement, case-fold collisions for creations,
+    /// and the exact `BaseExpectation`.
+    fn verify(&self, rel: &RelPath, expected: &BaseExpectation) -> Result<Observed, ApplyError> {
+        check_parent_live(self.root, rel)?;
+        if *expected == BaseExpectation::MustNotExist {
+            let entries = host_listing(self.root, &rel.parent_dir(), self.budget, rel)?;
+            if let Some(err) = find_case_collision(&entries, rel, None) {
+                return Err(err);
+            }
+        }
+        check_expectation_live(self.root, rel, expected, self.budget)
+    }
+
+    fn after_backup(&self, idx: usize, action: &PlannedAction) -> Result<(), ApplyError> {
+        self.hooks
+            .after_backup_before_mutate(idx, action)
+            .map_err(hook_error)
+    }
+
+    fn parent(&self, rel: &RelPath) -> Result<platform::ConfinedDir, ApplyError> {
+        platform::open_parent_dir_confined(self.root.safe_dir(), rel)
+    }
+
+    fn backup_file(&self, idx: usize, file: &BaseFile) -> Result<String, ApplyError> {
+        let name = backup_name(idx);
+        platform::write_txn_file(self.txn, &name, &file.bytes, file.meta.mode)?;
+        Ok(name)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_action(
+        &self,
+        idx: usize,
+        action: &PlannedAction,
+        completed: &mut Vec<UndoEntry>,
+    ) -> Result<(), ApplyError> {
+        self.hooks
+            .before_phase2_action(idx, action)
+            .map_err(hook_error)?;
+        self.root.verify_identity()?;
+        let push = |completed: &mut Vec<UndoEntry>, undo: Undo| {
+            completed.push(UndoEntry {
+                action_index: idx,
+                undo,
+            });
+        };
+        match &action.kind {
+            PlannedActionKind::DeleteFile { rel_path, expected } => {
+                let file = self
+                    .verify(rel_path, expected)?
+                    .file
+                    .ok_or_else(|| drift(rel_path, "expected regular file content"))?;
+                let backup = self.backup_file(idx, &file)?;
+                self.after_backup(idx, action)?;
+                let parent = self.parent(rel_path)?;
+                platform::unlink_file_confined(&parent, rel_path.file_name(), rel_path)?;
+                push(
+                    completed,
+                    Undo::RestoreDeletedFile {
+                        rel: rel_path.clone(),
+                        backup,
+                    },
+                );
+            }
+            PlannedActionKind::DeleteSymlink { rel_path, expected } => {
+                self.verify(rel_path, expected)?;
+                let BaseExpectation::MustMatchSymlink { target } = expected else {
+                    return Err(drift(
+                        rel_path,
+                        "symlink deletion requires a symlink expectation",
+                    ));
+                };
+                self.after_backup(idx, action)?;
+                let parent = self.parent(rel_path)?;
+                platform::unlink_file_confined(&parent, rel_path.file_name(), rel_path)?;
+                push(
+                    completed,
+                    Undo::RestoreDeletedSymlink {
+                        rel: rel_path.clone(),
+                        target: target.clone(),
+                    },
+                );
+            }
+            PlannedActionKind::DeleteDir { rel_path, expected } => {
+                let observed = self.verify(rel_path, expected)?;
+                let mode = observed.meta.map_or(0o755, |m| m.mode);
+                self.after_backup(idx, action)?;
+                let parent = self.parent(rel_path)?;
+                platform::rmdir_confined(&parent, rel_path.file_name(), rel_path)?;
+                push(
+                    completed,
+                    Undo::RestoreDeletedDir {
+                        rel: rel_path.clone(),
+                        mode,
+                    },
+                );
+            }
+            PlannedActionKind::CreateDir { rel_path, expected } => {
+                self.verify(rel_path, expected)?;
+                self.after_backup(idx, action)?;
+                if *expected == BaseExpectation::MustNotExist {
+                    let parent = self.parent(rel_path)?;
+                    let leaf = rel_path.file_name();
+                    platform::create_dir_confined(&parent, leaf, rel_path)?;
+                    push(
+                        completed,
+                        Undo::RemoveCreatedDir {
+                            rel: rel_path.clone(),
+                        },
+                    );
+                    platform::set_dir_mode_confined(&parent, leaf, 0o755, rel_path)?;
+                }
+            }
+            PlannedActionKind::WriteFile {
+                rel_path,
+                mode,
+                content,
+                sha256,
+                expected,
+            } => {
+                let bytes = verify_content(content, sha256, rel_path)?;
+                let observed = self.verify(rel_path, expected)?;
+                let tmp = temp_name(idx);
+                platform::write_txn_file(self.txn, &tmp, &bytes, normalize_file_mode(*mode))?;
+                let backup = match &observed.file {
+                    Some(old) => Some(self.backup_file(idx, old)?),
+                    None => None,
+                };
+                self.after_backup(idx, action)?;
+                let parent = self.parent(rel_path)?;
+                let leaf = rel_path.file_name();
+                match backup {
+                    None => {
+                        platform::restore_from_txn(self.txn, &tmp, &parent, leaf, true, rel_path)?;
+                        push(
+                            completed,
+                            Undo::RemoveCreatedFile {
+                                rel: rel_path.clone(),
+                                sha256: *sha256,
+                            },
+                        );
+                    }
+                    Some(backup) => {
+                        platform::restore_from_txn(self.txn, &tmp, &parent, leaf, false, rel_path)?;
+                        push(
+                            completed,
+                            Undo::RestoreOverwrittenFile {
+                                rel: rel_path.clone(),
+                                backup,
+                                written_sha256: *sha256,
+                            },
+                        );
+                    }
+                }
+            }
+            PlannedActionKind::SetMode {
+                rel_path,
+                new_mode,
+                expected,
+                ..
+            } => {
+                let file = self
+                    .verify(rel_path, expected)?
+                    .file
+                    .ok_or_else(|| drift(rel_path, "expected regular file content"))?;
+                self.after_backup(idx, action)?;
+                let parent = self.parent(rel_path)?;
+                platform::set_file_mode_confined(
+                    &parent,
+                    rel_path.file_name(),
+                    normalize_file_mode(*new_mode),
+                    rel_path,
+                )?;
+                push(
+                    completed,
+                    Undo::RestoreMode {
+                        rel: rel_path.clone(),
+                        old_mode: file.meta.mode,
+                        sha256: file.sha256,
+                    },
+                );
+            }
+            PlannedActionKind::Rename {
+                from,
+                to,
+                expected_from,
+                expected_to,
+            } => {
+                let source = self
+                    .verify(from, expected_from)?
+                    .file
+                    .ok_or_else(|| drift(from, "expected regular file content"))?;
+                let destination = self.verify(to, expected_to)?;
+                let to_backup = match &destination.file {
+                    Some(old) => Some(self.backup_file(idx, old)?),
+                    None => None,
+                };
+                self.after_backup(idx, action)?;
+                let from_parent = self.parent(from)?;
+                let to_parent = self.parent(to)?;
+                platform::rename_confined(
+                    &from_parent,
+                    from.file_name(),
+                    &to_parent,
+                    to.file_name(),
+                    to_backup.is_none(),
+                    to,
+                )?;
+                push(
+                    completed,
+                    Undo::RevertRename {
+                        from: from.clone(),
+                        to: to.clone(),
+                        sha256: source.sha256,
+                        to_backup,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies that `rel` still holds exactly the content this apply produced or expected.
+    fn expect_current_file(&self, rel: &RelPath, sha256: &[u8; 32]) -> Result<(), ApplyError> {
+        let current = self
+            .root
+            .safe_dir()
+            .read_file_verified(rel, self.budget.max_file_bytes)
+            .map_err(|err| map_gate(err, rel))?;
+        match current {
+            Some(file) if file.sha256 == *sha256 => Ok(()),
+            _ => Err(drift(
+                rel,
+                "target changed after this apply touched it; refusing to roll back over it",
+            )),
+        }
+    }
+
+    fn undo(&self, undo: &Undo) -> Result<(), ApplyError> {
+        match undo {
+            Undo::RemoveCreatedFile { rel, sha256 } => {
+                self.expect_current_file(rel, sha256)?;
+                let parent = self.parent(rel)?;
+                platform::unlink_file_confined(&parent, rel.file_name(), rel)
+            }
+            Undo::RestoreOverwrittenFile {
+                rel,
+                backup,
+                written_sha256,
+            } => {
+                self.expect_current_file(rel, written_sha256)?;
+                let parent = self.parent(rel)?;
+                platform::restore_from_txn(self.txn, backup, &parent, rel.file_name(), false, rel)
+            }
+            Undo::RestoreDeletedFile { rel, backup } => {
+                let parent = self.parent(rel)?;
+                platform::restore_from_txn(self.txn, backup, &parent, rel.file_name(), true, rel)
+            }
+            Undo::RestoreDeletedSymlink { rel, target } => {
+                let parent = self.parent(rel)?;
+                platform::symlink_confined(target, &parent, rel.file_name(), rel)
+            }
+            Undo::RestoreDeletedDir { rel, mode } => {
+                let parent = self.parent(rel)?;
+                platform::create_dir_confined(&parent, rel.file_name(), rel)?;
+                platform::set_dir_mode_confined(&parent, rel.file_name(), *mode, rel)
+            }
+            Undo::RemoveCreatedDir { rel } => {
+                let parent = self.parent(rel)?;
+                platform::rmdir_confined(&parent, rel.file_name(), rel)
+            }
+            Undo::RestoreMode {
+                rel,
+                old_mode,
+                sha256,
+            } => {
+                self.expect_current_file(rel, sha256)?;
+                let parent = self.parent(rel)?;
+                platform::set_file_mode_confined(&parent, rel.file_name(), *old_mode, rel)
+            }
+            Undo::RevertRename {
+                from,
+                to,
+                sha256,
+                to_backup,
+            } => {
+                self.expect_current_file(to, sha256)?;
+                let to_parent = self.parent(to)?;
+                let from_parent = self.parent(from)?;
+                platform::rename_confined(
+                    &to_parent,
+                    to.file_name(),
+                    &from_parent,
+                    from.file_name(),
+                    true,
+                    from,
+                )?;
+                match to_backup {
+                    Some(backup) => platform::restore_from_txn(
+                        self.txn,
+                        backup,
+                        &to_parent,
+                        to.file_name(),
+                        true,
+                        to,
+                    ),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Best-effort reverse-order rollback over all completed actions.
+    ///
+    /// Never stops at the first failure. The transaction directory is removed only when every
+    /// entry was restored; otherwise it is preserved for manual recovery.
+    fn run_rollback(&self, completed: Vec<UndoEntry>) -> RollbackStatus {
+        let mut restored_count = 0usize;
+        let mut failed: Vec<RollbackFailure> = Vec::new();
+        for entry in completed.into_iter().rev() {
+            let result = self
+                .hooks
+                .before_rollback_action(entry.action_index)
+                .map_err(hook_error)
+                .and_then(|()| self.undo(&entry.undo));
+            match result {
+                Ok(()) => restored_count += 1,
+                Err(err) => failed.push(RollbackFailure {
+                    rel_path: display(entry.undo.rel()),
+                    reason: err.to_string(),
+                }),
+            }
+        }
+        if failed.is_empty() {
+            match platform::remove_txn_dir(self.txn) {
+                Ok(()) => RollbackStatus::Succeeded { restored_count },
+                Err(detail) => RollbackStatus::PartialFailure {
+                    restored_count,
+                    failed: vec![RollbackFailure {
+                        rel_path: String::new(),
+                        reason: format!("transaction directory cleanup failed: {detail}"),
+                    }],
+                    backup_dir_preserved: self.txn.path().to_path_buf(),
+                },
+            }
+        } else {
+            RollbackStatus::PartialFailure {
+                restored_count,
+                failed,
+                backup_dir_preserved: self.txn.path().to_path_buf(),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+    use crate::apply::platform::TXN_DIR_PREFIX;
+    use crate::engine::evaluate;
+    use crate::policy::{Policy, PolicyPin};
+    use crate::report::{Report, SealedOpSummary, Tier};
+    use crate::snapshot::HostFsSnapshot;
+    use crate::types::{ChangeSet, DeltaOp, RawPath, TransferScope};
+
+    // ----- fixtures ---------------------------------------------------------------------------
+
+    struct Fx {
+        _td: tempfile::TempDir,
+        base: PathBuf,
+        host: PathBuf,
+    }
+
+    impl Fx {
+        fn new() -> Self {
+            let td = tempfile::TempDir::new().unwrap();
+            let base = std::fs::canonicalize(td.path()).unwrap();
+            let host = base.join("host");
+            std::fs::create_dir(&host).unwrap();
+            Self {
+                _td: td,
+                base,
+                host,
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.host.join(rel)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8], mode: u32) {
+            let path = self.path(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn mkdir(&self, rel: &str) {
+            std::fs::create_dir_all(self.path(rel)).unwrap();
+        }
+
+        fn read(&self, rel: &str) -> Vec<u8> {
+            std::fs::read(self.path(rel)).unwrap()
+        }
+
+        fn exists(&self, rel: &str) -> bool {
+            std::fs::symlink_metadata(self.path(rel)).is_ok()
+        }
+
+        fn mode(&self, rel: &str) -> u32 {
+            mode_of(&self.path(rel))
+        }
+
+        fn file_exp(&self, rel: &str) -> BaseExpectation {
+            BaseExpectation::must_match_file(sha256_bytes(&self.read(rel)), self.mode(rel))
+        }
+
+        fn evaluate_with(&self, sync_mode: SyncMode, ops: Vec<DeltaOp>, policy: &Policy) -> Report {
+            let snapshot = HostFsSnapshot::open(&self.host, policy.limits.clone()).unwrap();
+            let changeset = ChangeSet::manual(sync_mode, TransferScope::default(), ops);
+            evaluate(&changeset, &snapshot, policy)
+        }
+
+        fn plan(&self, ops: Vec<DeltaOp>) -> ApplyPlan {
+            plan_of(&self.evaluate_with(three_way(), ops, &Policy::default()))
+        }
+
+        fn root(&self) -> ApplyRoot {
+            ApplyRoot::open(&self.host).unwrap()
+        }
+
+        fn txn_leftovers(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.base)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(TXN_DIR_PREFIX))
+                })
+                .collect()
+        }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn rel(s: &str) -> RelPath {
+        RelPath::parse_str(s, &Limits::default()).unwrap()
+    }
+
+    const fn three_way() -> SyncMode {
+        SyncMode::ThreeWay {
+            baseline_sha256: [9; 32],
+        }
+    }
+
+    fn upsert(path: &str, bytes: &[u8], mode: u32, expected: BaseExpectation) -> DeltaOp {
+        DeltaOp::UpsertFile {
+            rel_path: RawPath::from(path),
+            mode,
+            content: ContentSource::InMemory(bytes.to_vec()),
+            sha256: sha256_bytes(bytes),
+            expected,
+            inode: None,
+        }
+    }
+
+    fn delete(path: &str, expected: BaseExpectation) -> DeltaOp {
+        DeltaOp::Delete {
+            rel_path: RawPath::from(path),
+            expected,
+        }
+    }
+
+    fn plan_of(report: &Report) -> ApplyPlan {
+        report
+            .plan()
+            .cloned()
+            .unwrap_or_else(|| panic!("evaluation produced no plan: {report:#?}"))
+    }
+
+    /// Pins every non-`Allow` operation and the plan digest.
+    fn approve_all(plan: &ApplyPlan) -> ApprovalSet {
+        ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: true,
+            approved_ops: plan
+                .op_summaries()
+                .iter()
+                .filter(|op| op.verdict == Verdict::Quarantine)
+                .map(|op| op.op_digest)
+                .collect(),
+        }
+    }
+
+    fn summary_op(op_digest: [u8; 32], verdict: Verdict, approvable: bool) -> SealedOpSummary {
+        SealedOpSummary {
+            op_index: 0,
+            rel_path: "x.txt".to_owned(),
+            op_digest,
+            verdict,
+            tier: if approvable {
+                Tier::Allow
+            } else {
+                Tier::StructuralError
+            },
+            approvable,
+        }
+    }
+
+    fn sealed(sync_mode: SyncMode, kind: PlannedActionKind) -> ApplyPlan {
+        let digest = [7u8; 32];
+        ApplyPlan::seal(
+            [3u8; 32],
+            Verdict::Allow,
+            sync_mode,
+            TransferScope::default(),
+            [0u8; 32],
+            vec![],
+            vec![summary_op(digest, Verdict::Allow, true)],
+            vec![PlannedAction {
+                op_index: 0,
+                op_digest: digest,
+                verdict: Verdict::Allow,
+                tier: Tier::Allow,
+                approvable: true,
+                kind,
+            }],
+        )
+    }
+
+    // ----- hooks ------------------------------------------------------------------------------
+
+    type HookResult = Result<(), ApplyHookFault>;
+    type SimpleHook = Box<dyn Fn() -> HookResult + Send + Sync>;
+    type ActionHook = Box<dyn Fn(usize, &PlannedAction) -> HookResult + Send + Sync>;
+    type IndexHook = Box<dyn Fn(usize) -> HookResult + Send + Sync>;
+
+    #[derive(Default)]
+    struct Hooks {
+        setup: Option<SimpleHook>,
+        phase1: Option<SimpleHook>,
+        before: Option<ActionHook>,
+        backup: Option<ActionHook>,
+        rollback: Option<IndexHook>,
+    }
+
+    impl ApplyHooks for Hooks {
+        fn on_transaction_dir_setup(&self) -> HookResult {
+            self.setup.as_ref().map_or(Ok(()), |h| h())
+        }
+        fn after_phase1_before_phase2(&self) -> HookResult {
+            self.phase1.as_ref().map_or(Ok(()), |h| h())
+        }
+        fn before_phase2_action(&self, index: usize, action: &PlannedAction) -> HookResult {
+            self.before.as_ref().map_or(Ok(()), |h| h(index, action))
+        }
+        fn after_backup_before_mutate(&self, index: usize, action: &PlannedAction) -> HookResult {
+            self.backup.as_ref().map_or(Ok(()), |h| h(index, action))
+        }
+        fn before_rollback_action(&self, index: usize) -> HookResult {
+            self.rollback.as_ref().map_or(Ok(()), |h| h(index))
+        }
+    }
+
+    fn io_fault_at(target: usize) -> ActionHook {
+        Box::new(move |idx, _| {
+            if idx == target {
+                Err(ApplyHookFault::InjectIoError(
+                    "injected I/O fault".to_owned(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn expect_phase2(err: ApplyError) -> (usize, ApplyError, RollbackStatus) {
+        match err {
+            ApplyError::Phase2Failed {
+                failed_action_index,
+                cause,
+                rollback,
+            } => (failed_action_index, *cause, rollback),
+            other => panic!("expected Phase2Failed, got {other:?}"),
+        }
+    }
+
+    // ----- happy paths ------------------------------------------------------------------------
+
+    #[test]
+    fn happy_path_applies_every_action_kind_with_exact_modes() {
+        let fx = Fx::new();
+        fx.write("old.txt", b"old", 0o644);
+        fx.mkdir("olddir");
+        symlink("old.txt", fx.path("link")).unwrap();
+        fx.write("over.txt", b"v1", 0o664);
+        fx.write("run.sh", b"#!/bin/sh\necho hi\n", 0o644);
+        fx.write("mv_from.txt", b"move me", 0o644);
+        fx.write("rep/a.txt", b"a", 0o644);
+        fx.write("rep/sub/b.txt", b"b", 0o644);
+
+        let ops = vec![
+            upsert(
+                "bin/tool.txt",
+                b"tool",
+                0o644,
+                BaseExpectation::MustNotExist,
+            ),
+            delete(
+                "link",
+                BaseExpectation::MustMatchSymlink {
+                    target: b"old.txt".to_vec(),
+                },
+            ),
+            DeltaOp::Rename {
+                from: RawPath::from("mv_from.txt"),
+                to: RawPath::from("mv_to.txt"),
+                expected_from: fx.file_exp("mv_from.txt"),
+                expected_to: BaseExpectation::MustNotExist,
+            },
+            DeltaOp::CreateDir {
+                rel_path: RawPath::from("newdir"),
+                expected: BaseExpectation::MustNotExist,
+            },
+            upsert("newdir/n.txt", b"n", 0o600, BaseExpectation::MustNotExist),
+            delete("old.txt", fx.file_exp("old.txt")),
+            delete("olddir", BaseExpectation::MustBeDir),
+            upsert("over.txt", b"v2", 0o644, fx.file_exp("over.txt")),
+            DeltaOp::ReplaceDir {
+                rel_path: RawPath::from("rep"),
+                expected: BaseExpectation::MustBeDir,
+            },
+            upsert("rep/new.txt", b"new", 0o644, BaseExpectation::MustNotExist),
+            DeltaOp::ModeChange {
+                rel_path: RawPath::from("run.sh"),
+                old_mode: 0o644,
+                new_mode: 0o755,
+                expected: fx.file_exp("run.sh"),
+            },
+        ];
+        let plan = fx.plan(ops);
+        let summary = apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap();
+
+        assert!(!summary.dry_run);
+        assert_eq!(summary.rollback, RollbackStatus::NotNeeded);
+        assert_eq!(summary.applied_actions, plan.actions().len());
+        assert_eq!(summary.files_written, 4);
+        assert_eq!(summary.files_deleted, 4); // link, old.txt, rep/a.txt, rep/sub/b.txt
+        assert_eq!(summary.dirs_deleted, 2); // olddir, rep/sub
+        assert_eq!(summary.dirs_created, 2); // bin, newdir
+        assert_eq!(summary.modes_changed, 1);
+        assert_eq!(summary.renames_applied, 1);
+
+        assert!(!fx.exists("old.txt") && !fx.exists("olddir") && !fx.exists("link"));
+        assert_eq!(fx.read("over.txt"), b"v2");
+        assert_eq!(fx.mode("over.txt"), 0o644);
+        assert_eq!(fx.mode("run.sh"), 0o755);
+        assert!(!fx.exists("mv_from.txt"));
+        assert_eq!(fx.read("mv_to.txt"), b"move me");
+        assert!(!fx.exists("rep/a.txt") && !fx.exists("rep/sub"));
+        assert_eq!(fx.read("rep/new.txt"), b"new");
+        assert_eq!(fx.mode("newdir"), 0o755);
+        assert_eq!(fx.mode("newdir/n.txt"), 0o644);
+        assert_eq!(fx.mode("bin"), 0o755);
+        assert_eq!(fx.read("bin/tool.txt"), b"tool");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn executable_write_gets_exact_0755_mode() {
+        let fx = Fx::new();
+        let plan = fx.plan(vec![upsert(
+            "scripts/build.sh",
+            b"#!/bin/sh\n",
+            0o775,
+            BaseExpectation::MustNotExist,
+        )]);
+        apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap();
+        assert_eq!(fx.mode("scripts/build.sh"), 0o755);
+        assert_eq!(fx.mode("scripts"), 0o755);
+    }
+
+    #[test]
+    fn sequential_same_path_simulation_replaces_file_with_directory() {
+        let fx = Fx::new();
+        fx.write("cfg", b"flat file", 0o644);
+        let ops = vec![
+            DeltaOp::ReplaceDir {
+                rel_path: RawPath::from("cfg"),
+                expected: fx.file_exp("cfg"),
+            },
+            upsert("cfg/a.txt", b"a", 0o644, BaseExpectation::MustNotExist),
+        ];
+        let plan = fx.plan(ops);
+        apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap();
+        assert_eq!(fx.mode("cfg"), 0o755);
+        assert!(std::fs::symlink_metadata(fx.path("cfg")).unwrap().is_dir());
+        assert_eq!(fx.read("cfg/a.txt"), b"a");
+    }
+
+    #[test]
+    fn dry_run_verifies_without_any_filesystem_writes() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o644);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"new", 0o644, fx.file_exp("a.txt")),
+            upsert("d/b.txt", b"b", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let summary = apply(&fx.root(), &plan, &ApprovalSet::default(), true).unwrap();
+        assert!(summary.dry_run);
+        assert_eq!(summary.files_written, 2);
+        assert_eq!(summary.dirs_created, 1);
+        assert_eq!(fx.read("a.txt"), b"orig");
+        assert!(!fx.exists("d"));
+        assert!(fx.txn_leftovers().is_empty());
+
+        // Dry-run still runs Phase 1 against the live host.
+        fx.write("a.txt", b"drifted", 0o644);
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), true).unwrap_err();
+        assert!(matches!(err, ApplyError::BaseDrift { .. }), "{err:?}");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    // ----- approval matrix --------------------------------------------------------------------
+
+    fn semantic_fixture() -> (Fx, ApplyPlan) {
+        let fx = Fx::new();
+        fx.write("run.sh", b"#!/bin/sh\necho hi\n", 0o644);
+        let report = fx.evaluate_with(
+            three_way(),
+            vec![DeltaOp::ModeChange {
+                rel_path: RawPath::from("run.sh"),
+                old_mode: 0o644,
+                new_mode: 0o755,
+                expected: fx.file_exp("run.sh"),
+            }],
+            &Policy::default(),
+        );
+        assert_eq!(report.verdict, Verdict::SemanticReview, "{report:#?}");
+        let plan = plan_of(&report);
+        (fx, plan)
+    }
+
+    #[test]
+    fn semantic_review_requires_pinned_approval() {
+        let (fx, plan) = semantic_fixture();
+        let root = fx.root();
+        let digest = plan.op_summaries()[0].op_digest;
+
+        let err = apply(&root, &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::SemanticApprovalRequired { .. }),
+            "{err:?}"
+        );
+        let no_digest = ApprovalSet {
+            approve_semantic: true,
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &no_digest, false).unwrap_err();
+        assert!(matches!(err, ApplyError::PlanDigestRequired), "{err:?}");
+        let pin_without_digest = ApprovalSet {
+            approved_ops: [digest].into_iter().collect(),
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &pin_without_digest, false).unwrap_err();
+        assert!(matches!(err, ApplyError::PlanDigestRequired), "{err:?}");
+        let wrong = ApprovalSet {
+            expect_plan_sha256: Some([0xAB; 32]),
+            approve_semantic: true,
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &wrong, false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::PlanDigestMismatch { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fx.mode("run.sh"), 0o644);
+        assert!(fx.txn_leftovers().is_empty());
+
+        let ok = ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: true,
+            ..ApprovalSet::default()
+        };
+        apply(&root, &plan, &ok, false).unwrap();
+        assert_eq!(fx.mode("run.sh"), 0o755);
+    }
+
+    #[test]
+    fn semantic_review_accepts_exact_op_digest_pin() {
+        let (fx, plan) = semantic_fixture();
+        let approvals = ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: false,
+            approved_ops: [plan.op_summaries()[0].op_digest].into_iter().collect(),
+        };
+        apply(&fx.root(), &plan, &approvals, false).unwrap();
+        assert_eq!(fx.mode("run.sh"), 0o755);
+    }
+
+    fn quarantine_ops() -> Vec<DeltaOp> {
+        vec![upsert(
+            ".github/workflows/ci.yml",
+            b"on: push\njobs: {}\n",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]
+    }
+
+    #[test]
+    fn quarantine_requires_exact_op_digest_pin() {
+        let fx = Fx::new();
+        let report = fx.evaluate_with(three_way(), quarantine_ops(), &Policy::default());
+        assert_eq!(report.verdict, Verdict::Quarantine, "{report:#?}");
+        let plan = plan_of(&report);
+        let root = fx.root();
+        let digest = plan.op_summaries()[0].op_digest;
+
+        let err = apply(&root, &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::ApprovalRequired { .. }),
+            "{err:?}"
+        );
+        let semantic_only = ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: true,
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &semantic_only, false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::ApprovalRequired { .. }),
+            "{err:?}"
+        );
+        let unknown = ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: false,
+            approved_ops: [digest, [0xEE; 32]].into_iter().collect(),
+        };
+        let err = apply(&root, &plan, &unknown, false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::UnknownApprovalPin { ref op_digest } if *op_digest == encode_hex(&[0xEE; 32])),
+            "{err:?}"
+        );
+        assert!(!fx.exists(".github"));
+
+        let pinned = ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: false,
+            approved_ops: [digest].into_iter().collect(),
+        };
+        apply(&root, &plan, &pinned, false).unwrap();
+        assert_eq!(fx.read(".github/workflows/ci.yml"), b"on: push\njobs: {}\n");
+        assert_eq!(fx.mode(".github/workflows/ci.yml"), 0o644);
+        assert_eq!(fx.mode(".github/workflows"), 0o755);
+    }
+
+    #[test]
+    fn quarantine_accepts_host_policy_pin_without_cli_flags() {
+        let fx = Fx::new();
+        let first = fx.evaluate_with(three_way(), quarantine_ops(), &Policy::default());
+        let digest = first.operations[0].op_digest;
+        let mut policy = Policy::default();
+        policy.approved_pins.push(PolicyPin {
+            op_digest: digest,
+            reason: Some("reviewed CI workflow".to_owned()),
+        });
+        let plan = plan_of(&fx.evaluate_with(three_way(), quarantine_ops(), &policy));
+        assert!(plan.policy_approved_ops().contains(&digest));
+        apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap();
+        assert!(fx.exists(".github/workflows/ci.yml"));
+    }
+
+    #[test]
+    fn non_approvable_operation_is_rejected_even_with_pins() {
+        let fx = Fx::new();
+        let digest = [5u8; 32];
+        let plan = ApplyPlan::seal(
+            [1u8; 32],
+            Verdict::Quarantine,
+            three_way(),
+            TransferScope::default(),
+            [0u8; 32],
+            vec![digest],
+            vec![summary_op(digest, Verdict::Error, false)],
+            vec![],
+        );
+        let approvals = ApprovalSet {
+            expect_plan_sha256: Some([1u8; 32]),
+            approve_semantic: true,
+            approved_ops: [digest].into_iter().collect(),
+        };
+        let err = apply(&fx.root(), &plan, &approvals, false).unwrap_err();
+        assert!(matches!(err, ApplyError::NotApprovable { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn two_way_plan_with_delete_requires_baseline() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"a", 0o644);
+        let plan = sealed(
+            SyncMode::TwoWayNoBaseline,
+            PlannedActionKind::DeleteFile {
+                rel_path: rel("a.txt"),
+                expected: fx.file_exp("a.txt"),
+            },
+        );
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::Gate(GateError::BaselineRequired(_))),
+            "{err:?}"
+        );
+        assert!(fx.exists("a.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn unchecked_expectation_is_forbidden() {
+        let fx = Fx::new();
+        let report = fx.evaluate_with(
+            three_way(),
+            vec![upsert("a.txt", b"a", 0o644, BaseExpectation::Unchecked)],
+            &Policy::default(),
+        );
+        let plan = plan_of(&report);
+        let err = apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::UncheckedExpectationForbidden { .. }),
+            "{err:?}"
+        );
+        assert!(!fx.exists("a.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn tampered_content_digest_fails_closed() {
+        let fx = Fx::new();
+        let plan = sealed(
+            three_way(),
+            PlannedActionKind::WriteFile {
+                rel_path: rel("a.txt"),
+                mode: 0o644,
+                content: ContentSource::InMemory(b"evil".to_vec()),
+                sha256: sha256_bytes(b"benign"),
+                expected: BaseExpectation::MustNotExist,
+            },
+        );
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::Gate(GateError::SourceUnstable(_))),
+            "{err:?}"
+        );
+        assert!(!fx.exists("a.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    // ----- locking & Phase-1 host checks ------------------------------------------------------
+
+    #[test]
+    fn concurrent_apply_fails_with_lock_unavailable() {
+        let fx = Fx::new();
+        let plan = fx.plan(vec![upsert(
+            "b.txt",
+            b"b",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (entered2, release2) = (Arc::clone(&entered), Arc::clone(&release));
+        let host = fx.host.clone();
+        let plan2 = plan.clone();
+        let worker = std::thread::spawn(move || {
+            let root = ApplyRoot::open(&host).unwrap();
+            let hooks = Hooks {
+                phase1: Some(Box::new(move || {
+                    entered2.wait();
+                    release2.wait();
+                    Ok(())
+                })),
+                ..Hooks::default()
+            };
+            apply_with_hooks(&root, &plan2, &ApprovalSet::default(), false, &hooks)
+        });
+        entered.wait();
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        release.wait();
+        assert!(matches!(err, ApplyError::LockUnavailable { .. }), "{err:?}");
+        worker.join().unwrap().unwrap();
+        assert_eq!(fx.read("b.txt"), b"b");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn phase1_detects_host_drift_after_evaluation() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o644);
+        let plan = fx.plan(vec![upsert("a.txt", b"new", 0o644, fx.file_exp("a.txt"))]);
+        fx.write("a.txt", b"host edit", 0o644);
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(matches!(err, ApplyError::BaseDrift { .. }), "{err:?}");
+        assert_eq!(fx.read("a.txt"), b"host edit");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn phase1_detects_case_fold_collision_with_host_entry() {
+        let fx = Fx::new();
+        let plan = fx.plan(vec![upsert(
+            "notes.txt",
+            b"n",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        fx.write("NOTES.txt", b"host", 0o644);
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::CaseCollision { ref existing, .. } if existing == "NOTES.txt"),
+            "{err:?}"
+        );
+        assert!(!fx.exists("notes.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn phase1_detects_symlinked_parent_directory() {
+        let fx = Fx::new();
+        fx.mkdir("sub");
+        let plan = fx.plan(vec![upsert(
+            "sub/x.txt",
+            b"x",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        let outside = fx.base.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir(fx.path("sub")).unwrap();
+        symlink(&outside, fx.path("sub")).unwrap();
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(matches!(err, ApplyError::SymlinkEscape { .. }), "{err:?}");
+        assert!(!outside.join("x.txt").exists());
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn cross_device_transaction_dir_fails_closed_without_mutation() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o644);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"new", 0o644, fx.file_exp("a.txt")),
+            upsert("b.txt", b"b", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let hooks = Hooks {
+            setup: Some(Box::new(|| Err(ApplyHookFault::InjectCrossDevice))),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        assert!(
+            matches!(err, ApplyError::CrossDeviceTransactionDir { .. }),
+            "{err:?}"
+        );
+        assert_eq!(fx.read("a.txt"), b"orig");
+        assert!(!fx.exists("b.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    // ----- Phase-2 re-verification & rollback -------------------------------------------------
+
+    #[test]
+    fn phase2_drift_rolls_back_earlier_actions() {
+        let fx = Fx::new();
+        fx.write("b.txt", b"v1", 0o644);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"a", 0o644, BaseExpectation::MustNotExist),
+            upsert("b.txt", b"v2", 0o644, fx.file_exp("b.txt")),
+        ]);
+        let drift_path = fx.path("b.txt");
+        let hooks = Hooks {
+            before: Some(Box::new(move |idx, _| {
+                if idx == 1 {
+                    std::fs::write(&drift_path, b"concurrent edit").unwrap();
+                }
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (idx, cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 1);
+        assert!(matches!(cause, ApplyError::BaseDrift { .. }), "{cause:?}");
+        assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 1 });
+        assert!(!fx.exists("a.txt"));
+        assert_eq!(fx.read("b.txt"), b"concurrent edit");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn phase2_io_fault_restores_overwritten_file() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o664);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"new", 0o755, fx.file_exp("a.txt")),
+            upsert("c.txt", b"c", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let hooks = Hooks {
+            backup: Some(io_fault_at(1)),
+            ..Hooks::default()
+        };
+        let err =
+            apply_with_hooks(&fx.root(), &plan, &approve_all(&plan), false, &hooks).unwrap_err();
+        let (idx, cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 1);
+        assert!(matches!(cause, ApplyError::Io { .. }), "{cause:?}");
+        assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 1 });
+        assert_eq!(fx.read("a.txt"), b"orig");
+        assert_eq!(fx.mode("a.txt"), 0o664);
+        assert!(!fx.exists("c.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn rollback_restores_deleted_entries_modes_and_renames() {
+        let fx = Fx::new();
+        fx.write("d/f.txt", b"keep me", 0o755);
+        symlink("raw-target", fx.path("ln")).unwrap();
+        fx.write("mv_from.txt", b"A", 0o644);
+        fx.write("mv_to.txt", b"B", 0o644);
+        fx.write("run.sh", b"#!/bin/sh\n", 0o644);
+        let ops = vec![
+            delete("d/f.txt", fx.file_exp("d/f.txt")),
+            delete("d", BaseExpectation::MustBeDir),
+            delete(
+                "ln",
+                BaseExpectation::MustMatchSymlink {
+                    target: b"raw-target".to_vec(),
+                },
+            ),
+            DeltaOp::Rename {
+                from: RawPath::from("mv_from.txt"),
+                to: RawPath::from("mv_to.txt"),
+                expected_from: fx.file_exp("mv_from.txt"),
+                expected_to: fx.file_exp("mv_to.txt"),
+            },
+            DeltaOp::ModeChange {
+                rel_path: RawPath::from("run.sh"),
+                old_mode: 0o644,
+                new_mode: 0o755,
+                expected: fx.file_exp("run.sh"),
+            },
+            upsert("z.txt", b"z", 0o644, BaseExpectation::MustNotExist),
+        ];
+        let plan = fx.plan(ops);
+        let last = plan.actions().len() - 1;
+        assert!(matches!(
+            plan.actions()[last].kind,
+            PlannedActionKind::WriteFile { .. }
+        ));
+        let hooks = Hooks {
+            backup: Some(io_fault_at(last)),
+            ..Hooks::default()
+        };
+        let err =
+            apply_with_hooks(&fx.root(), &plan, &approve_all(&plan), false, &hooks).unwrap_err();
+        let (idx, _cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, last);
+        assert_eq!(
+            rollback,
+            RollbackStatus::Succeeded {
+                restored_count: last
+            }
+        );
+        assert_eq!(fx.read("d/f.txt"), b"keep me");
+        assert_eq!(fx.mode("d/f.txt"), 0o755);
+        assert_eq!(
+            std::fs::read_link(fx.path("ln")).unwrap(),
+            PathBuf::from("raw-target")
+        );
+        assert_eq!(fx.read("mv_from.txt"), b"A");
+        assert_eq!(fx.read("mv_to.txt"), b"B");
+        assert_eq!(fx.mode("run.sh"), 0o644);
+        assert!(!fx.exists("z.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn partial_rollback_failure_preserves_backup_directory() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o644);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"new", 0o644, fx.file_exp("a.txt")),
+            upsert("c.txt", b"c", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let hooks = Hooks {
+            backup: Some(io_fault_at(1)),
+            rollback: Some(Box::new(|idx| {
+                if idx == 0 {
+                    Err(ApplyHookFault::InjectIoError(
+                        "injected rollback fault".to_owned(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (idx, _cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 1);
+        let RollbackStatus::PartialFailure {
+            restored_count,
+            failed,
+            backup_dir_preserved,
+        } = rollback
+        else {
+            panic!("expected partial rollback failure, got {rollback:?}");
+        };
+        assert_eq!(restored_count, 0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].rel_path, "a.txt");
+        assert!(failed[0].reason.contains("injected rollback fault"));
+        assert!(backup_dir_preserved.is_dir());
+        assert_eq!(mode_of(&backup_dir_preserved), 0o700);
+        assert_eq!(
+            std::fs::read(backup_dir_preserved.join("b0")).unwrap(),
+            b"orig"
+        );
+        assert_eq!(fx.read("a.txt"), b"new");
+        assert_eq!(fx.txn_leftovers(), vec![backup_dir_preserved]);
+    }
+
+    #[test]
+    fn noreplace_race_reports_target_exists_and_keeps_racer() {
+        let fx = Fx::new();
+        let plan = fx.plan(vec![upsert(
+            "new.txt",
+            b"ours",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        let race_path = fx.path("new.txt");
+        let hooks = Hooks {
+            backup: Some(Box::new(move |_, _| {
+                std::fs::write(&race_path, b"raced").unwrap();
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (idx, cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 0);
+        assert!(
+            matches!(cause, ApplyError::TargetExists { .. }),
+            "{cause:?}"
+        );
+        assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 0 });
+        assert_eq!(fx.read("new.txt"), b"raced");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn phase2_detects_symlink_swap_and_case_collision() {
+        let fx = Fx::new();
+        fx.mkdir("sub");
+        let outside = fx.base.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"a", 0o644, BaseExpectation::MustNotExist),
+            upsert("sub/x.txt", b"x", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let (sub, real, target) = (fx.path("sub"), fx.path("sub_real"), outside.clone());
+        let hooks = Hooks {
+            before: Some(Box::new(move |idx, _| {
+                if idx == 1 {
+                    std::fs::rename(&sub, &real).unwrap();
+                    symlink(&target, &sub).unwrap();
+                }
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (idx, cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 1);
+        assert!(
+            matches!(cause, ApplyError::SymlinkEscape { .. }),
+            "{cause:?}"
+        );
+        assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 1 });
+        assert!(!fx.exists("a.txt"));
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // Case-fold collision introduced between Phase 1 and the mutation.
+        let fx = Fx::new();
+        let plan = fx.plan(vec![upsert(
+            "readme.txt",
+            b"r",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        let colliding = fx.path("README.TXT");
+        let hooks = Hooks {
+            before: Some(Box::new(move |_, _| {
+                std::fs::write(&colliding, b"host").unwrap();
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (_, cause, _) = expect_phase2(err);
+        assert!(
+            matches!(cause, ApplyError::CaseCollision { .. }),
+            "{cause:?}"
+        );
+        assert!(!fx.exists("readme.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn rollback_refuses_to_clobber_concurrently_modified_target() {
+        let fx = Fx::new();
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"ours", 0o644, BaseExpectation::MustNotExist),
+            upsert("b.txt", b"b", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let a_path = fx.path("a.txt");
+        let hooks = Hooks {
+            backup: Some(Box::new(move |idx, _| {
+                if idx == 1 {
+                    std::fs::write(&a_path, b"user edit").unwrap();
+                    return Err(ApplyHookFault::InjectIoError("fault".to_owned()));
+                }
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (_, _, rollback) = expect_phase2(err);
+        assert!(
+            matches!(
+                rollback,
+                RollbackStatus::PartialFailure {
+                    restored_count: 0,
+                    ..
+                }
+            ),
+            "{rollback:?}"
+        );
+        assert_eq!(fx.read("a.txt"), b"user edit");
+    }
 }

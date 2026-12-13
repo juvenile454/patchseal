@@ -189,16 +189,17 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
 - `ApplyRoot::open(path: &Path) -> Result<ApplyRoot, ApplyError>`
 - `apply(root: &ApplyRoot, plan: &ApplyPlan, approvals: &ApprovalSet, dry_run: bool) -> Result<ApplySummary, ApplyError>`
 - Exact `ApplyHooks` invocation sequence (deterministic testing):
-  1. `on_transaction_dir_setup()`
-  2. Phase 1 checks (plan digest, approval matrix over all `op_summaries`, TwoWayNoBaseline delete prohibition, root identity, all `BaseExpectation`s with sequential same-path simulation, host `readdir` case collisions)
-  3. `after_phase1_before_phase2()`
-  4. For each Phase-2 action `i`:
+  1. Cooperative root lock, root identity check, plan digest, approval matrix over all `op_summaries`, and `TwoWayNoBaseline` delete prohibition (unapproved plans never touch the filesystem)
+  2. Same-FS `0700` transaction directory setup + `on_transaction_dir_setup()`
+  3. Phase 1 checks (all `BaseExpectation`s with sequential same-path simulation, content SHA-256 re-verification, host `readdir` case collisions)
+  4. `after_phase1_before_phase2()` (skipped on `--dry-run`)
+  5. For each Phase-2 action `i`:
      - `before_phase2_action(i, action)`
      - Phase-2 re-verify `BaseExpectation` + root identity
      - Backup existing target (when overwriting/deleting)
      - `after_backup_before_mutate(i, action)` (always called, including creations)
      - Execute FD-confined mutation (`0o644`/`0o755` normalized file modes, `0o755` dir mode)
-  5. On any Phase-2 error: reverse-order rollback over completed actions (invoking `before_rollback_action(j)` before each restore), returning `ApplyError::Phase2Failed { failed_action_index, cause, rollback }`.
+  6. On any Phase-2 error: reverse-order rollback over completed actions (invoking `before_rollback_action(j)` before each restore), returning `ApplyError::Phase2Failed { failed_action_index, cause, rollback }`.
 
 ---
 

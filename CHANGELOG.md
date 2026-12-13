@@ -85,8 +85,10 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
   corpus cases (`#01`–`#30`) and every `covered`/`partial` vector of the B01–B33 matrix; 9 benign tests
   driving at least 140 synthetic developer-workflow fixtures with 0 false positives on those fixtures
   plus sharpness controls; 22 deterministic barrier/TOCTOU and live-context apply tests; 94 CLI unit
-  tests, 35 CLI end-to-end tests, and 2 doctests. The benign result is synthetic and is not a
-  measurement on real repositories. Release binary: about 2.2 MiB (2,257,184 bytes) with the checkout's
+  tests, 35 CLI end-to-end tests, and 2 doctests. In an additional 75-commit replay across three public
+  OSS repositories (`BurntSushi/bstr` 22/25 Allow, `pallets/click` 17/25 Allow, `sindresorhus/ky` 2/25
+  Allow with conservative `PS-IND-OPAQUE-LIFECYCLE` review escalations), `patchseal` produced 0 errors.
+  Release binary: about 2.15 MiB (2,257,184 bytes) with the checkout's
   stripped `[profile.release]` on `x86_64-unknown-linux-gnu` with `rustc 1.96.0`; `cargo install`
   uses Cargo's default unstripped release profile and produces a larger binary.
 - Example `smolvm_tar_gate`: offline integration of the tar adapter, `evaluate`, and `apply` (clean,

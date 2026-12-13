@@ -17,7 +17,7 @@ It is built to stop **silent** host-side code execution: the things that fire wh
 a folder in an editor, run `git`, start a shell or an agent, or run `npm install`.
 
 - **Deterministic.** No model, no network, no heuristic scoring. Same input, same verdict, same digests.
-- **Small and auditable.** Pure Rust, `#![forbid(unsafe_code)]`, no C toolchain, no `serde_derive`/`syn` in the active build graph. About 2.2 MiB for the checkout's stripped `[profile.release]` build ([measurement details](#reproducible-evaluation)); `cargo install` uses Cargo's default, unstripped release profile and produces a larger binary.
+- **Small and auditable.** Pure Rust, `#![forbid(unsafe_code)]`, no C toolchain, no `serde_derive`/`syn` in the active build graph. About 2.15 MiB for the checkout's stripped `[profile.release]` build ([measurement details](#reproducible-evaluation)); `cargo install` uses Cargo's default, unstripped release profile and produces a larger binary.
 - **Fail-closed.** Known execution surfaces are escalated, supported manifests are allowed only when proven benign (an unparseable one is quarantined), and malformed input is a non-approvable error. Files outside its documented rule set are not inspected for execution semantics (see [limits](#what-patchseal-does-not-protect-against)).
 - **Boring defaults.** Ordinary source, test, and docs edits pass with exit code `0`.
 
@@ -235,9 +235,9 @@ or an unknown key in `.patchseal.toml`, produces exit `3` (`Error`, not approvab
 2. **Phase-2 I/O errors** during the mutation phase: the failure message reports the rollback
    status, `succeeded` or `partial_failure`. After `partial_failure` the backup directory is kept
    and is named in the report; inspect the host and that directory manually.
-3. **`CleanupFailed`**: phase 2 completed and the host *was* modified as planned, but removing the
-   transaction directory failed. The error reports `txn_dir_to_inspect`; inspect and remove it by
-   hand. Do not blindly re-run `apply`.
+3. **`CleanupFailed`**: phase 2 completed (the host may have been modified as planned), but removing the
+   transaction directory failed; cleanup may have partially removed temporary or backup files. The error
+   reports `txn_dir_to_inspect`; inspect and remove it by hand. Do not blindly re-run `apply`.
 4. **`stdout` write errors after the mutation** (a closed pipe or full disk while printing the
    `apply` summary, or after `baseline --out` has written its manifest): the writes already
    landed, and `stdout` may be empty or truncated. `stderr` states what had happened; inspect it
@@ -285,12 +285,24 @@ with `rustc 1.96.0`; nothing is estimated.
 | Deterministic barrier/TOCTOU and live-context regression tests for `apply` | 22 tests pass | `cargo test -p patchseal-core --all-features --locked --test apply_toctou` |
 | CLI: argument parsing, exit codes, stream contract (94 unit + 35 subprocess end-to-end) | 129 tests pass | `cargo test -p patchseal --locked` |
 | Whole workspace | 780 tests pass (552 core unit, 22 TOCTOU/apply, 66 adversarial, 9 benign test functions covering the 140+ fixtures, 2 doctests, 94 CLI unit, 35 CLI end-to-end) | `cargo test --workspace --all-features --locked` |
-| Release binary size | About 2.2 MiB (2,257,184 bytes) with the checkout's `[profile.release]` (`opt-level = "s"`, thin LTO, `codegen-units = 1`, `strip = true`), `x86_64-unknown-linux-gnu`, `rustc 1.96.0`. `cargo install patchseal` builds the published crate, which does not carry the workspace's `[profile.release]`, with Cargo's default (unstripped) release profile, so the installed binary is larger. The exact figure is re-measured for each release | `cargo build --release --locked -p patchseal && ls -l target/release/patchseal` |
+| Release binary size | About 2.15 MiB (2,257,184 bytes) with the checkout's `[profile.release]` (`opt-level = "s"`, thin LTO, `codegen-units = 1`, `strip = true`), `x86_64-unknown-linux-gnu`, `rustc 1.96.0`. `cargo install patchseal` builds the published crate, which does not carry the workspace's `[profile.release]`, with Cargo's default (unstripped) release profile, so the installed binary is larger | `cargo build --release --locked -p patchseal && ls -l target/release/patchseal` |
 
 The benign corpus is **synthetic**: hand-written fixtures that model ordinary developer changes. It
-shows the gate does not flag those patterns; it is *not* a measurement on real-world repositories, and
-"0 false positives" applies to those fixtures only. To measure real-world behaviour yourself, replay
-real commit history of any public project through the gate:
+shows the gate does not flag those patterns; "0 false positives" applies to those fixtures only.
+
+In an additional 75-commit replay across three independent public OSS repositories using
+`scripts/replay_oss_benign.sh --max-commits 25` (pinned commits: `BurntSushi/bstr` @ `cb7e1d4`,
+`pallets/click` @ `656c391`, `sindresorhus/ky` @ `1feef4d`), `patchseal` produced **0 errors**:
+
+- `BurntSushi/bstr` (Rust): **22/25 `Allow`**, 2 `SemanticReview` (dependency/feature and workspace
+  path-dependency edits), 1 `Quarantine` (`.github/workflows`).
+- `pallets/click` (Python): **17/25 `Allow`**, 4 `SemanticReview` (`uv.lock`, no lockfile analyzer in
+  v0.1; `pyproject.toml` edits were proven benign), 4 `Quarantine` (`.github/workflows`).
+- `sindresorhus/ky` (Node/TS): **2/25 `Allow`** (pure `package.json` version bumps), 20 `SemanticReview`
+  (conservative `PS-IND-OPAQUE-LIFECYCLE`, because `package.json` runs `"prepare": "npm run build"`
+  which v0.1 does not resolve statically), 3 `Quarantine` (`.github/workflows` and an agent instruction file).
+
+To measure real-world behaviour on your own repositories, replay real commit history through the gate:
 
 ```bash
 cargo build --release --locked -p patchseal

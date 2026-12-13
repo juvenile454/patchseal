@@ -1673,7 +1673,7 @@ fn benign_deletions_multi_manifest_commits_and_lockfile_churn_have_no_false_posi
 }
 
 #[test]
-fn benign_corpus_summary_has_at_least_130_fixtures_and_zero_false_positives() {
+fn benign_corpus_summary_has_at_least_140_fixtures_and_zero_false_positives() {
     let fixtures = all_fixtures();
     let names: BTreeSet<&str> = fixtures.iter().map(|f| f.name).collect();
     assert_eq!(

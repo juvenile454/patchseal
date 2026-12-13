@@ -661,7 +661,8 @@ pub enum BaseExpectation {
     },
     /// Target path must exist as a directory.
     MustBeDir,
-    /// Stateless evaluation only; forbidden during [`crate::apply::apply`].
+    /// Stateless evaluation only; forbidden during `crate::apply::apply` (with the `apply`
+    /// feature).
     Unchecked,
 }
 
@@ -939,11 +940,15 @@ impl ChangeSet {
     }
 }
 
-/// Set of caller-provided approvals verified by [`crate::apply::apply`].
+/// Set of caller-provided approvals verified by `crate::apply::apply` (with the `apply`
+/// feature).
+///
+/// `ApprovalSet::default()` grants nothing: no plan pin, no semantic approval, no `op_digest`
+/// pins, and no two-way overwrite opt-in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalSet {
     /// Expected `plan_sha256` from a prior `check`. Mandatory whenever `approve_semantic` is
-    /// `true` or `approved_ops` is non-empty.
+    /// `true`, `approved_ops` is non-empty, or `allow_two_way_overwrite` is `true`.
     pub expect_plan_sha256: Option<[u8; 32]>,
     /// Grants approval for all `Verdict::SemanticReview` (`LOW`/`MEDIUM`) operations in the
     /// pinned plan. Never approves `Verdict::Quarantine` or `Verdict::Error`.
@@ -951,6 +956,18 @@ pub struct ApprovalSet {
     /// Exact `op_digest` pins approving specific `Verdict::Quarantine` or
     /// `Verdict::SemanticReview` operations. Never approves `Verdict::Error`.
     pub approved_ops: BTreeSet<[u8; 32]>,
+    /// Explicit opt-in (CLI: `--allow-two-way-overwrite`) to overwrite or change the mode of
+    /// **existing** host files under [`SyncMode::TwoWayNoBaseline`], i.e. `WriteFile` actions
+    /// expecting `BaseExpectation::MustMatchFile` and `SetMode` actions.
+    ///
+    /// Without a `BaselineManifest` such mutations are refused by default, because the expected
+    /// host state is the live host at evaluation time rather than the pre-session state, so no
+    /// session drift protection applies. Requires `expect_plan_sha256` to be `Some(_)` (otherwise
+    /// apply fails with `ApplyError::PlanDigestRequired`). Never permits destructive actions
+    /// (deletions and renames), which always require a baseline. Has no effect under
+    /// [`SyncMode::ThreeWay`] and approves no `SemanticReview`/`Quarantine` operation by itself.
+    /// Defaults to `false`.
+    pub allow_two_way_overwrite: bool,
 }
 
 /// Filesystem entry kind observed in a [`BaseSnapshot`].

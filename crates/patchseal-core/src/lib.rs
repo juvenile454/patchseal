@@ -5,9 +5,17 @@
 //! `patchseal-core` verifies untrusted workspace deltas (`DirectoryDelta`, `TarArchive`) against a
 //! trusted host workspace snapshot (`BaseSnapshot` / `BaselineManifest`) and host-only policy
 //! (`.patchseal.toml`), producing a deterministic [`Report`] and a cryptographically sealed
-//! [`ApplyPlan`] that can be applied via two-phase FD-confined [`apply::ApplyRoot`].
+//! [`ApplyPlan`] that can be applied via two-phase FD-confined `apply::ApplyRoot` (with the
+//! `apply` feature).
 //!
 //! # Quick Example (`tar` + `apply` features)
+//!
+//! Recommended host-safe flow: a pre-session [`BaselineManifest`] (three-way sync, so drift and
+//! deletions are checked against the state the agent started from) plus the host-owned
+//! `.patchseal.toml` policy when present. Without a baseline (`SyncMode::TwoWayNoBaseline`),
+//! apply refuses deletions/renames and refuses to overwrite or change the mode of existing host
+//! files unless [`ApprovalSet::allow_two_way_overwrite`] is set together with a pinned
+//! `plan_sha256`.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "tar", feature = "apply"))]
@@ -17,11 +25,18 @@
 //! #     baseline: &patchseal_core::BaselineManifest,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! use patchseal_core::{
-//!     ApplyRoot, ApprovalSet, HostFsSnapshot, Policy, TarDeltaOptions, TransferScope, Verdict,
-//!     apply, evaluate, from_tar_archive,
+//!     ApplyRoot, ApprovalSet, HostFsSnapshot, Limits, Policy, RelPath, SafeDir,
+//!     TarDeltaOptions, TransferScope, Verdict, apply, evaluate, from_tar_archive, load_from_host,
 //! };
 //!
-//! let policy = Policy::default();
+//! // Load the host-owned policy only if it exists; never fall back on arbitrary load errors.
+//! let root = SafeDir::open_root(host)?;
+//! let policy_rel = RelPath::parse_str(".patchseal.toml", &Limits::default())?;
+//! let policy = if root.lstat_rel(&policy_rel)?.is_some() {
+//!     load_from_host(&root, &policy_rel, &Limits::default())?
+//! } else {
+//!     Policy::default()
+//! };
 //! let snap = HostFsSnapshot::open(host, policy.limits.clone())?;
 //! let opts = TarDeltaOptions {
 //!     scope: TransferScope::default(),

@@ -15,11 +15,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use patchseal_core::path::unicode_tables;
 use patchseal_core::{
-    ApplySummary, Finding, OpDecision, Report, RollbackStatus, SurfaceDelta, SyncMode, Verdict,
-    encode_hex,
+    ApplyPlan, ApplySummary, Finding, OpDecision, Report, RollbackStatus, SurfaceDelta, SyncMode,
+    Verdict, encode_hex,
 };
 
 /// Number of leading hex characters shown for host manifest digests.
@@ -130,6 +131,47 @@ pub fn format_error_with_rollback(
             Err(_) => format_error(message, OutputFormat::Json),
         },
     }
+}
+
+/// Formats a [`patchseal_core::ApplyError::CleanupFailed`] error according to `format`.
+///
+/// Phase 2 completed (the host was modified as planned), but removing the private transaction
+/// directory failed; cleanup may already have removed part of its contents, so no complete
+/// backup is promised. Text output is the escaped `error:` line plus a line naming the quoted,
+/// escaped remaining transaction path to inspect manually. JSON output is a pretty-printed
+/// `{"schema_version": 1, "error": ..., "phase2_completed": true, "txn_dir_to_inspect": ...}`
+/// object plus a newline.
+#[must_use]
+pub fn format_error_cleanup_failed(
+    message: &str,
+    backup_dir: &Path,
+    format: OutputFormat,
+) -> String {
+    let txn_dir = backup_dir.to_string_lossy();
+    match format {
+        OutputFormat::Text => {
+            let mut text = format_error(message, OutputFormat::Text);
+            let _ = writeln!(
+                text,
+                "error: phase-2 apply completed; inspect remaining transaction path {} manually \
+                 before retrying",
+                quote_for_display(&txn_dir)
+            );
+            text
+        }
+        OutputFormat::Json => pretty_json(&serde_json::json!({
+            "schema_version": 1,
+            "error": message,
+            "phase2_completed": true,
+            "txn_dir_to_inspect": txn_dir,
+        })),
+    }
+}
+
+/// Formats an escaped, single-line `warning:` diagnostic for `stderr`.
+#[must_use]
+pub fn format_warning(message: &str) -> String {
+    format!("warning: {}\n", escape_text_once(message))
 }
 
 /// Escapes `text` for single-line terminal display without double-escaping.
@@ -443,14 +485,46 @@ fn render_surface_delta(out: &mut Lines, delta: &SurfaceDelta) {
     }
 }
 
+/// Flag that opts in to overwriting / mode changes of existing host files without a baseline.
+const TWO_WAY_OPT_IN_FLAG: &str = "--allow-two-way-overwrite";
+
+/// Note printed below an approval command that carries [`TWO_WAY_OPT_IN_FLAG`].
+const TWO_WAY_BASELINE_NOTE: &str = "Note: this plan overwrites or changes the mode of existing \
+     host files without a baseline; re-running check and apply with --baseline <manifest> \
+     (recommended) avoids --allow-two-way-overwrite.";
+
 fn render_approval_hints(out: &mut Lines, report: &Report, plan_hex: &str) {
+    let needs_two_way_opt_in = report.sync_mode == SyncMode::TwoWayNoBaseline
+        && report
+            .plan()
+            .is_some_and(ApplyPlan::has_existing_target_mutations);
     match report.verdict {
-        Verdict::Allow => out.line("No approval required."),
+        Verdict::Allow if !needs_two_way_opt_in => out.line("No approval required."),
+        Verdict::Allow => {
+            out.line(
+                "No review approval required, but this plan overwrites or changes the mode of \
+                 existing host files without a baseline (two-way sync).",
+            );
+            out.line(
+                "Re-run check and apply with --baseline <manifest> (recommended), or opt in \
+                 explicitly with the pinned plan digest:",
+            );
+            out.line(format!(
+                "  patchseal apply ... --expect-plan {plan_hex} {TWO_WAY_OPT_IN_FLAG}"
+            ));
+        }
         Verdict::SemanticReview => {
             out.line("To apply after review, pin the plan digest:");
-            out.line(format!(
-                "  patchseal apply ... --expect-plan {plan_hex} --approve-semantic"
-            ));
+            let mut cmd =
+                format!("  patchseal apply ... --expect-plan {plan_hex} --approve-semantic");
+            if needs_two_way_opt_in {
+                cmd.push(' ');
+                cmd.push_str(TWO_WAY_OPT_IN_FLAG);
+            }
+            out.line(cmd);
+            if needs_two_way_opt_in {
+                out.line(TWO_WAY_BASELINE_NOTE);
+            }
         }
         Verdict::Quarantine => {
             out.line("To apply after review, pin the plan digest and each quarantined op_digest:");
@@ -472,7 +546,14 @@ fn render_approval_hints(out: &mut Lines, report: &Report, plan_hex: &str) {
             {
                 cmd.push_str(" --approve-semantic");
             }
+            if needs_two_way_opt_in {
+                cmd.push(' ');
+                cmd.push_str(TWO_WAY_OPT_IN_FLAG);
+            }
             out.line(cmd);
+            if needs_two_way_opt_in {
+                out.line(TWO_WAY_BASELINE_NOTE);
+            }
         }
         Verdict::Error => {
             out.line("Verdict ERROR cannot be approved or applied; fix the source and re-run.");
@@ -1211,5 +1292,238 @@ mod tests {
             v["rollback"]["backup_dir_preserved"],
             "/host/.patchseal-tx\u{202E}"
         );
+    }
+
+    // ---- A01: cleanup failure and warnings -----------------------------------------------
+
+    #[test]
+    fn cleanup_failed_text_escapes_hostile_path_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let hostile = std::ffi::OsStr::from_bytes(
+            b"/host/.patchseal-tx-\xff\x1b[31m\r\n\xe2\x80\xae\"q\\x\xe2\x80\xa8",
+        );
+        let txn = Path::new(hostile);
+        let text = format_error_cleanup_failed(
+            "phase-2 apply completed, but cleanup failed\u{1b}[2J",
+            txn,
+            OutputFormat::Text,
+        );
+        assert_no_raw_unsafe(&text);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert_eq!(
+            lines[0],
+            "error: phase-2 apply completed, but cleanup failed\\u{001B}[2J"
+        );
+        assert_eq!(
+            lines[1],
+            "error: phase-2 apply completed; inspect remaining transaction path \
+             \"/host/.patchseal-tx-\u{FFFD}\\u{001B}[31m\\u{000D}\\u{000A}\\u{202E}\\\"q\\\\x\
+             \\u{2028}\" manually before retrying"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "error: phase-2 apply completed, but cleanup failed\\u{{001B}}[2J\n\
+                 error: phase-2 apply completed; inspect remaining transaction path {} manually \
+                 before retrying\n",
+                quote_for_display(&txn.to_string_lossy())
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_failed_json_is_valid_and_complete() {
+        let txn = PathBuf::from(format!("/host/.patchseal-tx-{NASTY}"));
+        let out = format_error_cleanup_failed("boom \"q\"\n", &txn, OutputFormat::Json);
+        assert!(out.starts_with("{\n  \""), "{out}");
+        assert!(out.ends_with("}\n"));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "error",
+                "phase2_completed",
+                "schema_version",
+                "txn_dir_to_inspect"
+            ]
+        );
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["error"], "boom \"q\"\n");
+        assert_eq!(v["phase2_completed"], true);
+        assert_eq!(
+            v["txn_dir_to_inspect"],
+            format!("/host/.patchseal-tx-{NASTY}")
+        );
+        assert_eq!(
+            out,
+            format_error_cleanup_failed("boom \"q\"\n", &txn, OutputFormat::Json)
+        );
+    }
+
+    #[test]
+    fn warning_is_single_escaped_line() {
+        assert_eq!(
+            format_warning("two-way\u{1b}[31m\n\u{202E}"),
+            "warning: two-way\\u{001B}[31m\\u{000A}\\u{202E}\n"
+        );
+        assert_eq!(format_warning("plain"), "warning: plain\n");
+    }
+
+    // ---- A04 / E2-A: approval hints for two-way overwrites -------------------------------
+
+    /// Evaluates a real two-way directory delta that mutates the existing host file
+    /// `src/lib.rs` (content overwrite) or `run.sh` (mode `0755` -> `0644`).
+    fn two_way_existing_target_report(mode_change: bool) -> Report {
+        use patchseal_core::{DirDeltaOptions, HostFsSnapshot, from_directory_delta};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let host = tmp.path().join("host");
+        let sandbox = tmp.path().join("sandbox");
+        for base in [&host, &sandbox] {
+            std::fs::create_dir_all(base.join("src")).unwrap();
+            std::fs::write(base.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+            std::fs::write(base.join("run.sh"), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(base.join("run.sh"), PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        if mode_change {
+            std::fs::set_permissions(sandbox.join("run.sh"), PermissionsExt::from_mode(0o644))
+                .unwrap();
+        } else {
+            std::fs::write(sandbox.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+        }
+        let policy = Policy::default();
+        let snap = HostFsSnapshot::open(&host, policy.limits.clone()).unwrap();
+        let opts = DirDeltaOptions {
+            scope: TransferScope::default(),
+            detect_deletes: false,
+        };
+        let cs = from_directory_delta(&sandbox, &snap, None, &opts, &policy.limits).unwrap();
+        let report = evaluate(&cs, &snap, &policy);
+        assert_eq!(report.verdict, Verdict::Allow);
+        assert_eq!(report.operations.len(), 1);
+        let op_kind = if mode_change {
+            OpKind::ModeChange
+        } else {
+            OpKind::UpsertFile
+        };
+        assert_eq!(report.operations[0].op_kind, op_kind);
+        assert!(report.plan().unwrap().has_existing_target_mutations());
+        report
+    }
+
+    #[test]
+    fn two_way_existing_target_allow_hint_requires_baseline_or_opt_in() {
+        for mode_change in [false, true] {
+            let report = two_way_existing_target_report(mode_change);
+            let plan_hex = encode_hex(&report.plan_sha256);
+            let text = format_report(&report, OutputFormat::Text).unwrap();
+            assert!(!text.contains("No approval required."), "{text}");
+            assert!(
+                text.contains("existing host files without a baseline"),
+                "{text}"
+            );
+            assert!(
+                text.contains("--baseline <manifest> (recommended)"),
+                "{text}"
+            );
+            assert_eq!(
+                command_lines(&text),
+                vec![format!(
+                    "  patchseal apply ... --expect-plan {plan_hex} --allow-two-way-overwrite"
+                )]
+            );
+            // With a baseline the same mutation needs no opt-in hint.
+            let mut three_way = report;
+            three_way.sync_mode = SyncMode::ThreeWay {
+                baseline_sha256: [1; 32],
+            };
+            let text = format_report(&three_way, OutputFormat::Text).unwrap();
+            assert!(text.contains("No approval required."), "{text}");
+            assert!(!text.contains("--allow-two-way-overwrite"), "{text}");
+        }
+    }
+
+    #[test]
+    fn two_way_existing_target_review_hints_include_opt_in() {
+        for mode_change in [false, true] {
+            let mut report = two_way_existing_target_report(mode_change);
+            let path = report.operations[0].rel_path.clone();
+            mark_op(
+                &mut report,
+                0,
+                Verdict::SemanticReview,
+                Tier::SemanticReview,
+                Severity::Medium,
+                &path,
+                "review",
+            );
+            let plan_hex = encode_hex(&report.plan_sha256);
+            let text = format_report(&report, OutputFormat::Text).unwrap();
+            assert_eq!(
+                command_lines(&text),
+                vec![format!(
+                    "  patchseal apply ... --expect-plan {plan_hex} --approve-semantic \
+                     --allow-two-way-overwrite"
+                )]
+            );
+            assert!(text.contains(TWO_WAY_BASELINE_NOTE), "{text}");
+
+            let mut report = two_way_existing_target_report(mode_change);
+            let path = report.operations[0].rel_path.clone();
+            mark_op(
+                &mut report,
+                0,
+                Verdict::Quarantine,
+                Tier::QuarantineHard,
+                Severity::High,
+                &path,
+                "quarantine",
+            );
+            let plan_hex = encode_hex(&report.plan_sha256);
+            let digest = encode_hex(&report.operations[0].op_digest);
+            let text = format_report(&report, OutputFormat::Text).unwrap();
+            let cmds = command_lines(&text);
+            assert_eq!(
+                cmds,
+                vec![format!(
+                    "  patchseal apply ... --expect-plan {plan_hex} --approve {digest} \
+                     --allow-two-way-overwrite"
+                )]
+            );
+            assert!(text.contains(TWO_WAY_BASELINE_NOTE), "{text}");
+            // Still only flags and 64-hex digests on the command line.
+            for token in cmds[0].split_whitespace().skip(3) {
+                assert!(token.starts_with("--") || is_hex64(token), "{token}");
+            }
+        }
+    }
+
+    #[test]
+    fn pure_creation_in_two_way_needs_no_opt_in_hint() {
+        let report = base_report(&["src/new.rs"]);
+        assert_eq!(report.sync_mode, SyncMode::TwoWayNoBaseline);
+        assert!(!report.plan().unwrap().has_existing_target_mutations());
+        let text = format_report(&report, OutputFormat::Text).unwrap();
+        assert!(text.contains("No approval required."), "{text}");
+        assert!(!text.contains("--allow-two-way-overwrite"), "{text}");
+        let mut report = base_report(&["docs/a.md"]);
+        mark_op(
+            &mut report,
+            0,
+            Verdict::Quarantine,
+            Tier::QuarantineHard,
+            Severity::High,
+            "docs/a.md",
+            "q",
+        );
+        let text = format_report(&report, OutputFormat::Text).unwrap();
+        assert!(!text.contains("--allow-two-way-overwrite"), "{text}");
+        assert!(!text.contains(TWO_WAY_BASELINE_NOTE), "{text}");
     }
 }

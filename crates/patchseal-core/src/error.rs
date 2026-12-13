@@ -232,12 +232,16 @@ impl std::error::Error for GateError {
     }
 }
 
-/// Errors returned by two-phase host application ([`crate::apply::apply`]).
+/// Errors returned by two-phase host application (`crate::apply::apply`, with the `apply`
+/// feature).
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum ApplyError {
-    /// Caller supplied approval flags (`--approve` / `--approve-semantic`) without pinning
-    /// `--expect-plan <plan_sha256>`.
+    /// Caller supplied approval flags (`--approve` / `--approve-semantic`, i.e.
+    /// [`crate::ApprovalSet::approved_ops`] / [`crate::ApprovalSet::approve_semantic`]) or the
+    /// two-way overwrite opt-in (`--allow-two-way-overwrite`, i.e.
+    /// [`crate::ApprovalSet::allow_two_way_overwrite`]) without pinning
+    /// `--expect-plan <plan_sha256>` ([`crate::ApprovalSet::expect_plan_sha256`]).
     PlanDigestRequired,
     /// Expected `plan_sha256` did not match the sealed [`crate::ApplyPlan`].
     PlanDigestMismatch {
@@ -335,9 +339,14 @@ pub enum ApplyError {
     },
     /// Wrapped [`GateError`].
     Gate(GateError),
-    /// Backup directory preservation path when cleanup itself failed after success.
+    /// Phase-2 apply completed (the host **was** modified as planned), but removing the private
+    /// transaction directory afterwards failed.
+    ///
+    /// Cleanup may already have removed some temporary and backup files before failing, so the
+    /// remaining directory is **not** guaranteed to hold a complete backup. Inspect (and remove)
+    /// the remaining path manually; do not blindly re-run the apply.
     CleanupFailed {
-        /// Preserved transaction/backup directory path.
+        /// Remaining transaction directory path to inspect manually (contents may be partial).
         backup_dir: PathBuf,
         /// Failure detail.
         detail: String,
@@ -364,9 +373,9 @@ impl From<GateError> for ApplyError {
 impl fmt::Display for ApplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PlanDigestRequired => {
-                f.write_str("approvals require --expect-plan <plan_sha256>")
-            }
+            Self::PlanDigestRequired => f.write_str(
+                "approvals and --allow-two-way-overwrite require --expect-plan <plan_sha256>",
+            ),
             Self::PlanDigestMismatch { expected, actual } => {
                 write!(f, "plan_sha256 mismatch: expected {expected}, got {actual}")
             }
@@ -436,7 +445,9 @@ impl fmt::Display for ApplyError {
             Self::Gate(err) => write!(f, "gate error during apply: {err}"),
             Self::CleanupFailed { backup_dir, detail } => write!(
                 f,
-                "transaction cleanup failed (backup preserved at '{}'): {detail}",
+                "phase-2 apply completed, but transaction directory cleanup failed (inspect \
+                 remaining path '{}' manually; cleanup may have partially removed temporary and \
+                 backup files): {detail}",
                 backup_dir.display()
             ),
         }

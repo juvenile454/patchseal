@@ -470,7 +470,8 @@ impl PlannedAction {
     }
 }
 
-/// Concrete physical mutation kinds supported by two-phase [`crate::apply::apply`].
+/// Concrete physical mutation kinds supported by two-phase `crate::apply::apply` (with the
+/// `apply` feature).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlannedActionKind {
@@ -568,6 +569,25 @@ impl PlannedActionKind {
     #[must_use]
     pub const fn is_destructive(&self) -> bool {
         self.is_delete() || matches!(self, Self::Rename { .. })
+    }
+
+    /// Returns `true` if this action mutates the content or mode of an **existing** host file:
+    /// a [`Self::WriteFile`] replacing a file (`expected` is
+    /// [`BaseExpectation::MustMatchFile`]) or any [`Self::SetMode`].
+    ///
+    /// Under [`SyncMode::TwoWayNoBaseline`] such actions are refused by apply unless the caller
+    /// explicitly opts in via [`crate::ApprovalSet::allow_two_way_overwrite`] together with a
+    /// pinned `plan_sha256`. Pure creations (`WriteFile` with `MustNotExist`, `CreateDir`) and
+    /// destructive actions (see [`Self::is_destructive`]) are not covered by this predicate.
+    #[must_use]
+    pub const fn is_existing_target_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteFile {
+                expected: BaseExpectation::MustMatchFile { .. },
+                ..
+            } | Self::SetMode { .. }
+        )
     }
 
     pub(crate) fn encode_into(&self, h: &mut HashWriter) {
@@ -790,6 +810,15 @@ impl ApplyPlan {
     pub fn actions(&self) -> &[PlannedAction] {
         &self.actions
     }
+
+    /// Returns `true` if any physical action overwrites or changes the mode of an existing host
+    /// file (see [`PlannedActionKind::is_existing_target_mutation`]).
+    #[must_use]
+    pub fn has_existing_target_mutations(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| a.kind.is_existing_target_mutation())
+    }
 }
 
 /// Single restoration failure encountered during best-effort reverse-order rollback.
@@ -885,14 +914,20 @@ impl Serialize for RollbackStatus {
     }
 }
 
-/// Summary of a completed (or dry-run) [`crate::apply::apply`] execution.
+/// Summary of a completed (or dry-run) `crate::apply::apply` execution (with the `apply`
+/// feature).
+///
+/// Serialized as JSON with a leading `"schema_version": 1` field (like [`Report`] and
+/// [`crate::BaselineManifest`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplySummary {
     /// Digest of the applied sealed plan.
     pub plan_sha256: [u8; 32],
     /// `true` if Phase 1 checks passed and Phase 2 writes were skipped (`--dry-run`).
     pub dry_run: bool,
-    /// Total physical actions processed.
+    /// Total physical actions processed, including verify-only actions (e.g. `CreateDir` with
+    /// `MustBeDir`) that do not mutate the host. Use [`Self::host_mutation_count`] to decide
+    /// whether the host was (or, for a dry run, would be) modified.
     pub applied_actions: usize,
     /// Regular files written or replaced.
     pub files_written: usize,
@@ -910,9 +945,27 @@ pub struct ApplySummary {
     pub rollback: RollbackStatus,
 }
 
+impl ApplySummary {
+    /// Returns the number of real host mutations (files written/replaced, files or symlinks
+    /// deleted, directories created/deleted, mode changes, and renames).
+    ///
+    /// Unlike [`Self::applied_actions`], verify-only actions (e.g. `CreateDir` with `MustBeDir`)
+    /// are not counted. For a dry run this is the number of mutations that *would* be performed.
+    #[must_use]
+    pub const fn host_mutation_count(&self) -> usize {
+        self.files_written
+            .saturating_add(self.files_deleted)
+            .saturating_add(self.dirs_created)
+            .saturating_add(self.dirs_deleted)
+            .saturating_add(self.modes_changed)
+            .saturating_add(self.renames_applied)
+    }
+}
+
 impl Serialize for ApplySummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut st = serializer.serialize_struct("ApplySummary", 10)?;
+        let mut st = serializer.serialize_struct("ApplySummary", 11)?;
+        st.serialize_field("schema_version", &1u32)?;
         st.serialize_field("plan_sha256", &encode_hex(&self.plan_sha256))?;
         st.serialize_field("dry_run", &self.dry_run)?;
         st.serialize_field("applied_actions", &self.applied_actions)?;
@@ -1053,4 +1106,103 @@ pub(crate) fn compute_plan_sha256(
     }
 
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary() -> ApplySummary {
+        ApplySummary {
+            plan_sha256: [0xAB; 32],
+            dry_run: false,
+            applied_actions: 9,
+            files_written: 1,
+            files_deleted: 2,
+            dirs_created: 1,
+            dirs_deleted: 1,
+            modes_changed: 1,
+            renames_applied: 1,
+            rollback: RollbackStatus::NotNeeded,
+        }
+    }
+
+    #[test]
+    fn host_mutation_count_sums_real_mutations_only() {
+        let s = summary();
+        assert_eq!(s.host_mutation_count(), 7);
+        let verify_only = ApplySummary {
+            applied_actions: 1,
+            files_written: 0,
+            files_deleted: 0,
+            dirs_created: 0,
+            dirs_deleted: 0,
+            modes_changed: 0,
+            renames_applied: 0,
+            ..summary()
+        };
+        assert_eq!(verify_only.host_mutation_count(), 0);
+        let huge = ApplySummary {
+            files_written: usize::MAX,
+            ..summary()
+        };
+        assert_eq!(huge.host_mutation_count(), usize::MAX);
+    }
+
+    #[test]
+    fn apply_summary_json_leads_with_schema_version_1() {
+        let text = serde_json::to_string(&summary()).unwrap();
+        assert!(text.starts_with("{\"schema_version\":1,"), "{text}");
+        assert!(text.contains("\"applied_actions\":9"), "{text}");
+        assert!(
+            text.contains("\"rollback\":{\"status\":\"not_needed\"}"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn existing_target_mutation_predicate_covers_overwrites_and_mode_changes_only() {
+        let limits = crate::types::Limits::default();
+        let rel = RelPath::parse_str("a.txt", &limits).unwrap();
+        let existing = BaseExpectation::must_match_file([1; 32], 0o644);
+        let write = |expected: BaseExpectation| PlannedActionKind::WriteFile {
+            rel_path: rel.clone(),
+            mode: 0o644,
+            content: ContentSource::InMemory(b"x".to_vec()),
+            sha256: crate::types::sha256_bytes(b"x"),
+            expected,
+        };
+        assert!(write(existing.clone()).is_existing_target_mutation());
+        assert!(!write(BaseExpectation::MustNotExist).is_existing_target_mutation());
+        assert!(
+            PlannedActionKind::SetMode {
+                rel_path: rel.clone(),
+                old_mode: 0o644,
+                new_mode: 0o755,
+                expected: existing.clone(),
+            }
+            .is_existing_target_mutation()
+        );
+        for expected in [BaseExpectation::MustNotExist, BaseExpectation::MustBeDir] {
+            assert!(
+                !PlannedActionKind::CreateDir {
+                    rel_path: rel.clone(),
+                    expected,
+                }
+                .is_existing_target_mutation()
+            );
+        }
+        let delete = PlannedActionKind::DeleteFile {
+            rel_path: rel.clone(),
+            expected: existing.clone(),
+        };
+        assert!(delete.is_destructive() && !delete.is_existing_target_mutation());
+        let rename = PlannedActionKind::Rename {
+            from: rel.clone(),
+            to: RelPath::parse_str("b.txt", &limits).unwrap(),
+            expected_from: existing,
+            expected_to: BaseExpectation::MustNotExist,
+        };
+        assert!(rename.is_destructive() && !rename.is_existing_target_mutation());
+    }
 }

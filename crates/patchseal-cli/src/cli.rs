@@ -29,19 +29,25 @@ use lexopt::{Parser, ValueExt as _};
 use patchseal_core::analyzers::json_strict::parse_json_strict;
 use patchseal_core::fs_safe::{open_regular_file_nofollow, read_regular_file_bounded};
 use patchseal_core::{
-    ApplyError, ApplyRoot, ApprovalSet, BaselineManifest, ChangeSet, DirDeltaOptions,
-    HostFsSnapshot, Limits, Policy, RelPath, Report, SafeDir, TarDeltaOptions, TransferScope,
-    Verdict, apply, decode_hex_32, encode_hex, evaluate, from_directory_delta, from_tar_archive,
-    load_from_host, load_from_trusted_path,
+    ApplyError, ApplyPlan, ApplyRoot, ApplySummary, ApprovalSet, BaselineManifest, ChangeSet,
+    DirDeltaOptions, HostFsSnapshot, Limits, Policy, RelPath, Report, SafeDir, SyncMode,
+    TarDeltaOptions, TransferScope, Verdict, apply, decode_hex_32, encode_hex, evaluate,
+    from_directory_delta, from_tar_archive, load_from_host, load_from_trusted_path,
 };
 
 use crate::format::{
-    OutputFormat, format_apply_summary, format_error, format_error_with_rollback, format_report,
-    quote_for_display,
+    OutputFormat, format_apply_summary, format_error, format_error_cleanup_failed,
+    format_error_with_rollback, format_report, format_warning, quote_for_display,
 };
 
-/// Exit code for CLI usage errors, I/O errors, parse errors, and `Verdict::Error`.
+/// Exit code for CLI usage errors, I/O errors, parse errors, `Verdict::Error`, Phase-2 apply
+/// failures, and post-apply cleanup / output failures (see `docs/CONTRACT.md` §6).
 const EXIT_ERROR: u8 = 3;
+
+/// `stderr` warning printed after a real two-way apply that overwrote or changed the mode of
+/// existing host files (`--allow-two-way-overwrite`).
+const TWO_WAY_OVERWRITE_WARNING: &str = "applied in two-way mode without baseline \
+     (--allow-two-way-overwrite): session drift protection was disabled";
 
 /// Maximum attempts to create a uniquely named temporary file for `baseline --out`.
 const TEMP_CREATE_ATTEMPTS: usize = 32;
@@ -68,7 +74,12 @@ OPTIONS:
 Run 'patchseal <COMMAND> --help' for command-specific options.
 
 EXIT CODES:
-    0 allow / success    1 semantic review    2 quarantine    3 error
+    0  allow / success
+    1  semantic review required (nothing applied)
+    2  quarantine approval required (nothing applied)
+    3  error: input/usage/policy/verdict errors before apply (host unchanged), phase-2 apply
+       failures (stderr/JSON report the rollback status), or post-apply cleanup/output
+       failures (the host may already be modified); check stderr/JSON before retrying
 ";
 
 /// Usage text of `patchseal baseline`.
@@ -122,9 +133,22 @@ OPTIONS:
         --approve <hex64>      Approve one op_digest (repeatable; needs --expect-plan)
         --approve-file <json>  JSON file with expect_plan_sha256 / approve_semantic / approved_ops / pins
         --approve-semantic     Approve all semantic-review operations (needs --expect-plan)
+        --allow-two-way-overwrite
+                               Without --baseline, allow overwriting or changing the mode of
+                               existing host files (needs --expect-plan or expect_plan_sha256
+                               in --approve-file; never allows deletions or renames; prefer
+                               --baseline). Only accepted on the command line.
         --dry-run              Run every check but do not modify the host
         --format <text|json>   Output format (default: text)
     -h, --help                 Print help
+
+EXIT CODES:
+    0  applied (or dry run passed)
+    1  semantic review required; nothing applied
+    2  quarantine approval required; nothing applied
+    3  error: a pre-apply error (host unchanged), a phase-2 apply error (stderr/JSON report
+       whether the rollback succeeded), or a post-apply cleanup/output failure (the host may
+       already be modified); check stderr/JSON before retrying
 ";
 
 /// Selected subcommand, used to pick the right help text.
@@ -191,6 +215,8 @@ struct ScanArgs {
     approve_file: Option<PathBuf>,
     /// `--approve-semantic` (apply only).
     approve_semantic: bool,
+    /// `--allow-two-way-overwrite` (apply only; deliberately not settable via `--approve-file`).
+    allow_two_way_overwrite: bool,
     /// `--dry-run` (apply only).
     dry_run: bool,
 }
@@ -328,6 +354,7 @@ fn parse_scan(parser: &mut Parser, is_apply: bool) -> Res<Option<ScanArgs>> {
     let mut approve = Vec::new();
     let mut approve_file = None;
     let mut approve_semantic = false;
+    let mut allow_two_way_overwrite = false;
     let mut dry_run = false;
     while let Some(arg) = parser.next().map_err(lx)? {
         match arg {
@@ -350,6 +377,7 @@ fn parse_scan(parser: &mut Parser, is_apply: bool) -> Res<Option<ScanArgs>> {
                 set_once(&mut approve_file, path_value(parser)?, "--approve-file")?;
             }
             Long("approve-semantic") if is_apply => approve_semantic = true,
+            Long("allow-two-way-overwrite") if is_apply => allow_two_way_overwrite = true,
             Long("dry-run") if is_apply => dry_run = true,
             other => return Err(lx(other.unexpected())),
         }
@@ -375,6 +403,7 @@ fn parse_scan(parser: &mut Parser, is_apply: bool) -> Res<Option<ScanArgs>> {
         approve,
         approve_file,
         approve_semantic,
+        allow_two_way_overwrite,
         dry_run,
     }))
 }
@@ -388,15 +417,27 @@ struct Streams<'a> {
 }
 
 impl Streams<'_> {
+    /// Writes `text` plus a trailing newline (if missing) to `stdout` and flushes it.
+    ///
+    /// Stops at the first failing `write` / `flush` call: after an error, no further write is
+    /// attempted on `stdout`.
+    fn write_stdout(&mut self, text: &str) -> io::Result<()> {
+        self.out.write_all(text.as_bytes())?;
+        if !text.ends_with('\n') {
+            self.out.write_all(b"\n")?;
+        }
+        self.out.flush()
+    }
+
     /// Writes `text` plus a trailing newline (if missing) to `stdout`.
     fn emit(&mut self, text: &str) -> Res<()> {
-        let mut result = self.out.write_all(text.as_bytes());
-        if result.is_ok() && !text.ends_with('\n') {
-            result = self.out.write_all(b"\n");
-        }
-        result
-            .and_then(|()| self.out.flush())
+        self.write_stdout(text)
             .map_err(|e| format!("failed to write to stdout: {e}"))
+    }
+
+    /// Writes a `warning:` line to `stderr` (write failures are ignored).
+    fn warn(&mut self, message: &str) {
+        let _ = self.err.write_all(format_warning(message).as_bytes());
     }
 
     /// Writes a diagnostic line to `stderr` (write failures are ignored: nowhere left to report).
@@ -897,7 +938,8 @@ fn run_baseline(args: &BaselineArgs, streams: &mut Streams) -> Res<u8> {
     let bytes = manifest
         .to_json_bytes_bounded(policy.limits.max_manifest_bytes)
         .map_err(|e| e.to_string())?;
-    write_atomic(&out.location, &bytes)?;
+    // The complete summary is formatted *before* the manifest is written, so no formatting
+    // error can occur after the disk write.
     let entries = manifest.entries.len();
     let digest = encode_hex(&manifest.manifest_sha256());
     let out_display = args.out.to_string_lossy();
@@ -919,7 +961,16 @@ fn run_baseline(args: &BaselineArgs, streams: &mut Streams) -> Res<u8> {
             text
         }
     };
-    streams.emit(&text)?;
+    write_atomic(&out.location, &bytes)?;
+    if let Err(err) = streams.write_stdout(&text) {
+        // Never routed through `Streams::fail`: that would retry the broken `stdout`.
+        streams.diag(&format!(
+            "baseline manifest was ALREADY WRITTEN to {} (sha256 {digest}); failed to write \
+             summary to stdout: {err} (stdout may be empty or truncated)",
+            quote_for_display(&out_display)
+        ));
+        return Ok(EXIT_ERROR);
+    }
     Ok(0)
 }
 
@@ -1092,6 +1143,8 @@ fn build_approvals(
         expect_plan_sha256: args.expect_plan,
         approve_semantic: args.approve_semantic,
         approved_ops: args.approve.iter().copied().collect(),
+        // Only ever set from the command line, so the opt-in is always visible in the call.
+        allow_two_way_overwrite: args.allow_two_way_overwrite,
     };
     if let Some(control) = approve_file {
         let bytes = read_control_file(control, "--approve-file", limits.max_manifest_bytes)?;
@@ -1130,13 +1183,56 @@ fn run_apply(args: &ScanArgs, streams: &mut Streams) -> Res<u8> {
         Err(err) => return apply_failure(&err, &report, args.format, streams),
     };
     match apply(&root, plan, &approvals, args.dry_run) {
-        Ok(summary) => {
-            let text = format_apply_summary(&summary, args.format)?;
-            streams.emit(&text)?;
-            Ok(0)
-        }
+        Ok(summary) => Ok(apply_success(args, plan, &summary, streams)),
         Err(err) => apply_failure(&err, &report, args.format, streams),
     }
+}
+
+/// Reports a successful [`apply()`] (real or dry run) and returns the exit code.
+///
+/// Prints the two-way overwrite warning on `stderr` when a real apply without a baseline
+/// mutated existing host files. If formatting or writing the summary to `stdout` fails, the
+/// host may already be modified: the failure is never routed through [`Streams::fail`] (which
+/// would retry the broken `stdout`) but reported once on `stderr` with exit `3`, stating
+/// whether and how many host mutations already happened.
+fn apply_success(
+    args: &ScanArgs,
+    plan: &ApplyPlan,
+    summary: &ApplySummary,
+    streams: &mut Streams,
+) -> u8 {
+    if !args.dry_run
+        && plan.sync_mode() == SyncMode::TwoWayNoBaseline
+        && plan.has_existing_target_mutations()
+    {
+        streams.warn(TWO_WAY_OVERWRITE_WARNING);
+    }
+    let written = format_apply_summary(summary, args.format)
+        .and_then(|text| streams.write_stdout(&text).map_err(|e| e.to_string()));
+    let Err(err) = written else {
+        return 0;
+    };
+    let plan_hex = encode_hex(&summary.plan_sha256);
+    let mutations = summary.host_mutation_count();
+    let message = if args.dry_run {
+        format!(
+            "dry-run succeeded (no changes written to the host); failed to write summary to \
+             stdout: {err} (stdout may be empty or truncated)"
+        )
+    } else if mutations > 0 {
+        format!(
+            "phase-2 apply ALREADY MODIFIED the host (plan {plan_hex}, {mutations} \
+             mutation(s)); failed to write summary to stdout: {err} (stdout may be empty or \
+             truncated; do not blindly re-run)"
+        )
+    } else {
+        format!(
+            "apply completed with 0 host mutations (plan {plan_hex}); failed to write summary \
+             to stdout: {err} (stdout may be empty or truncated)"
+        )
+    };
+    streams.diag(&message);
+    EXIT_ERROR
 }
 
 /// Maps an [`ApplyError`] to streams and an exit code.
@@ -1145,6 +1241,9 @@ fn run_apply(args: &ScanArgs, streams: &mut Streams) -> Res<u8> {
 /// the copy-pasteable `--expect-plan` / `--approve` flags (it is shown, quoted and escaped, in
 /// the report on `stdout`). Phase-2 failures additionally list every rollback failure and the
 /// preserved backup directory (text on `stderr`, structured `rollback` object in JSON mode).
+/// [`ApplyError::CleanupFailed`] means Phase 2 completed (the host was modified as planned) and
+/// names the remaining transaction directory to inspect. For both, a failing JSON write to
+/// `stdout` is reported once on `stderr` and never retried.
 fn apply_failure(
     err: &ApplyError,
     report: &Report,
@@ -1184,15 +1283,33 @@ fn apply_failure(
                 format_error_with_rollback(&message, rollback, OutputFormat::Text).as_bytes(),
             );
             if format == OutputFormat::Json {
-                let _ = streams.emit(&format_error_with_rollback(
-                    &message,
-                    rollback,
-                    OutputFormat::Json,
-                ));
+                let json = format_error_with_rollback(&message, rollback, OutputFormat::Json);
+                report_json_error(streams, &json);
+            }
+            Ok(EXIT_ERROR)
+        }
+        ApplyError::CleanupFailed { backup_dir, .. } => {
+            let message = err.to_string();
+            let _ = streams.err.write_all(
+                format_error_cleanup_failed(&message, backup_dir, OutputFormat::Text).as_bytes(),
+            );
+            if format == OutputFormat::Json {
+                let json = format_error_cleanup_failed(&message, backup_dir, OutputFormat::Json);
+                report_json_error(streams, &json);
             }
             Ok(EXIT_ERROR)
         }
         other => Ok(streams.fail(&other.to_string(), format)),
+    }
+}
+
+/// Writes the JSON error object `json` to `stdout`; if that fails, reports the failure once on
+/// `stderr` without any further `stdout` write attempt.
+fn report_json_error(streams: &mut Streams, json: &str) {
+    if let Err(write_err) = streams.write_stdout(json) {
+        streams.diag(&format!(
+            "failed to write JSON error to stdout: {write_err} (stdout may be empty or truncated)"
+        ));
     }
 }
 
@@ -1269,8 +1386,22 @@ mod tests {
         }
 
         fn check_json(&self) -> serde_json::Value {
-            let out = self.check(&["--format", "json"]);
+            self.check_json_with(&[])
+        }
+
+        fn check_json_with(&self, extra: &[&str]) -> serde_json::Value {
+            let mut args = vec!["--format", "json"];
+            args.extend_from_slice(extra);
+            let out = self.check(&args);
             serde_json::from_str(&out.stdout).unwrap()
+        }
+
+        /// Captures a trusted baseline of the host (outside both trees) and returns its path.
+        fn baseline(&self) -> PathBuf {
+            let manifest = self.tmp.path().join("fx-baseline.json");
+            let out = run(&["baseline", "--to", s(&self.host), "--out", s(&manifest)]);
+            assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+            manifest
         }
 
         fn host_read(&self, rel: &str) -> String {
@@ -1678,8 +1809,9 @@ mod tests {
     #[test]
     fn apply_dry_run_leaves_host_untouched() {
         let fx = Fx::new();
+        let manifest = fx.baseline();
         write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n");
-        let out = fx.apply(&["--dry-run"]);
+        let out = fx.apply(&["--baseline", s(&manifest), "--dry-run"]);
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
         assert!(out.stdout.to_lowercase().contains("dry"), "{}", out.stdout);
         assert!(out.stderr.is_empty());
@@ -1689,11 +1821,14 @@ mod tests {
     #[test]
     fn apply_allow_writes_without_approvals() {
         let fx = Fx::new();
+        let manifest = fx.baseline();
         write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n");
         write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
-        let out = fx.apply(&["--format", "json"]);
+        let out = fx.apply(&["--baseline", s(&manifest), "--format", "json"]);
         assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+        assert!(out.stderr.is_empty(), "{}", out.stderr);
         let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(json["schema_version"], 1);
         assert_eq!(json["dry_run"], false);
         assert_eq!(fx.host_read("src/lib.rs"), "pub fn b() {}\n");
         assert_eq!(fx.host_read("src/new.rs"), "pub fn n() {}\n");
@@ -1702,47 +1837,46 @@ mod tests {
     #[test]
     fn apply_allow_checks_expect_plan_when_supplied() {
         let fx = Fx::new();
+        let manifest = fx.baseline();
         write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n");
         let wrong = "0".repeat(64);
-        let out = fx.apply(&["--expect-plan", &wrong]);
+        let out = fx.apply(&["--baseline", s(&manifest), "--expect-plan", &wrong]);
         assert_eq!(out.code, 3);
         assert!(out.stderr.contains("plan_sha256 mismatch"));
         assert_eq!(fx.host_read("src/lib.rs"), "pub fn a() {}\n");
-        let plan = plan_of(&fx.check_json());
-        assert_eq!(fx.apply(&["--expect-plan", &plan]).code, 0);
+        let plan = plan_of(&fx.check_json_with(&["--baseline", s(&manifest)]));
+        let ok = fx.apply(&["--baseline", s(&manifest), "--expect-plan", &plan]);
+        assert_eq!(ok.code, 0, "stderr: {}", ok.stderr);
         assert_eq!(fx.host_read("src/lib.rs"), "pub fn b() {}\n");
+    }
+
+    fn mode_of(fx: &Fx, rel: &str) -> u32 {
+        fs::metadata(fx.host.join(rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
     }
 
     #[test]
     fn apply_semantic_requires_approval() {
         let fx = semantic_fixture();
-        let out = fx.apply(&[]);
+        let manifest = fx.baseline();
+        let b = ["--baseline", s(&manifest)];
+        let out = fx.apply(&b);
         assert_eq!(out.code, 1);
         assert_verdict_text(&out.stdout, "semantic_review");
         assert!(out.stderr.contains("--approve-semantic"));
-        assert_eq!(
-            fs::metadata(fx.host.join("run.sh"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o644
-        );
+        assert_eq!(mode_of(&fx, "run.sh"), 0o644);
         // Approval without --expect-plan fails closed.
-        let no_plan = fx.apply(&["--approve-semantic"]);
+        let no_plan = fx.apply(&[b[0], b[1], "--approve-semantic"]);
         assert_eq!(no_plan.code, 3);
         assert!(no_plan.stderr.contains("--expect-plan"));
-        let plan = plan_of(&fx.check_json());
-        let ok = fx.apply(&["--expect-plan", &plan, "--approve-semantic"]);
+        let plan = plan_of(&fx.check_json_with(&b));
+        let ok = fx.apply(&[b[0], b[1], "--expect-plan", &plan, "--approve-semantic"]);
         assert_eq!(ok.code, 0, "stderr: {}", ok.stderr);
-        assert_eq!(
-            fs::metadata(fx.host.join("run.sh"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
+        assert!(ok.stderr.is_empty(), "{}", ok.stderr);
+        assert_eq!(mode_of(&fx, "run.sh"), 0o755);
     }
 
     #[test]
@@ -2653,6 +2787,601 @@ mod tests {
                 );
             } else {
                 assert!(stdout.is_empty());
+            }
+        }
+    }
+
+    // ---- A01: post-mutation stdout failures ----------------------------------------------
+
+    /// Failure mode of a [`StubOut`] `stdout` writer.
+    #[derive(Clone, Copy, Debug)]
+    enum StubMode {
+        /// Every `write` fails with `BrokenPipe`.
+        AlwaysFail,
+        /// Accepts the first `n` bytes, then every `write` fails with `StorageFull` (ENOSPC).
+        Partial(usize),
+        /// Every `write` succeeds; `flush` fails.
+        FlushFail,
+    }
+
+    const STUB_MODES: [StubMode; 3] = [
+        StubMode::AlwaysFail,
+        StubMode::Partial(7),
+        StubMode::FlushFail,
+    ];
+
+    /// Broken `stdout` stub that counts every `write` / `flush` call after its first failure.
+    struct StubOut {
+        mode: StubMode,
+        accepted: Vec<u8>,
+        write_calls: usize,
+        failures: usize,
+        calls_after_failure: usize,
+    }
+
+    impl StubOut {
+        fn new(mode: StubMode) -> Self {
+            Self {
+                mode,
+                accepted: Vec::new(),
+                write_calls: 0,
+                failures: 0,
+                calls_after_failure: 0,
+            }
+        }
+
+        fn note_call(&mut self) {
+            if self.failures > 0 {
+                self.calls_after_failure += 1;
+            }
+        }
+
+        fn fail(&mut self, kind: io::ErrorKind) -> io::Error {
+            self.failures += 1;
+            io::Error::new(kind, "injected stdout failure")
+        }
+    }
+
+    impl Write for StubOut {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.note_call();
+            self.write_calls += 1;
+            match self.mode {
+                StubMode::AlwaysFail => Err(self.fail(io::ErrorKind::BrokenPipe)),
+                StubMode::Partial(limit) => {
+                    let room = limit.saturating_sub(self.accepted.len());
+                    if room == 0 {
+                        return Err(self.fail(io::ErrorKind::StorageFull));
+                    }
+                    let n = room.min(buf.len());
+                    self.accepted.extend_from_slice(&buf[..n]);
+                    Ok(n)
+                }
+                StubMode::FlushFail => {
+                    self.accepted.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.note_call();
+            match self.mode {
+                StubMode::FlushFail => Err(self.fail(io::ErrorKind::Other)),
+                StubMode::AlwaysFail | StubMode::Partial(_) => Ok(()),
+            }
+        }
+    }
+
+    /// Result of one CLI invocation against a broken `stdout` stub.
+    struct StubRun {
+        code: u8,
+        stdout: StubOut,
+        stderr: String,
+    }
+
+    fn run_stub(args: &[&str], mode: StubMode) -> StubRun {
+        let mut out = StubOut::new(mode);
+        let mut err = Vec::new();
+        let code = run_with_args_io(args.iter().map(|a| (*a).to_owned()), &mut out, &mut err);
+        StubRun {
+            code,
+            stdout: out,
+            stderr: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// Asserts exactly one failing `stdout` call and no retry afterwards.
+    #[track_caller]
+    fn assert_single_stdout_failure(stub: &StubOut, context: &str) {
+        assert_eq!(
+            stub.failures, 1,
+            "{context}: expected exactly one failing call"
+        );
+        assert_eq!(
+            stub.calls_after_failure, 0,
+            "{context}: a second stdout write/flush was attempted after the failure"
+        );
+        if let StubMode::Partial(limit) = stub.mode {
+            assert!(stub.accepted.len() <= limit, "{context}");
+        }
+    }
+
+    /// Like [`assert_single_stdout_failure`], and additionally asserts that no error object was
+    /// appended to the (possibly truncated) summary bytes on `stdout`.
+    #[track_caller]
+    fn assert_post_success_stdout_failure(stub: &StubOut, context: &str) {
+        assert_single_stdout_failure(stub, context);
+        let accepted = String::from_utf8_lossy(&stub.accepted);
+        assert!(!accepted.contains("\"error\""), "{context}: {accepted}");
+        assert!(!accepted.contains("error:"), "{context}: {accepted}");
+    }
+
+    #[test]
+    fn apply_stdout_failure_after_real_mutation_reports_already_modified() {
+        for mode in STUB_MODES {
+            for format in ["text", "json"] {
+                let ctx = format!("{mode:?} --format {format}");
+                let fx = Fx::new();
+                write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+                let plan = plan_of(&fx.check_json());
+                let run = run_stub(&fx.args("apply", &["--format", format]), mode);
+                assert_eq!(run.code, 3, "{ctx}: {}", run.stderr);
+                assert_post_success_stdout_failure(&run.stdout, &ctx);
+                // The host was modified despite exit 3.
+                assert_eq!(fx.host_read("src/new.rs"), "pub fn n() {}\n", "{ctx}");
+                assert!(
+                    run.stderr.starts_with(&format!(
+                        "error: phase-2 apply ALREADY MODIFIED the host (plan {plan}, 1 \
+                         mutation(s)); failed to write summary to stdout: "
+                    )),
+                    "{ctx}: {}",
+                    run.stderr
+                );
+                assert!(run.stderr.contains("injected stdout failure"), "{ctx}");
+                assert!(
+                    run.stderr
+                        .trim_end()
+                        .ends_with("(stdout may be empty or truncated; do not blindly re-run)"),
+                    "{ctx}: {}",
+                    run.stderr
+                );
+                assert_eq!(run.stderr.lines().count(), 1, "{ctx}: {}", run.stderr);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_stdout_failure_with_zero_mutations_does_not_claim_modification() {
+        for mode in STUB_MODES {
+            for format in ["text", "json"] {
+                let ctx = format!("{mode:?} --format {format}");
+                // Identical trees: an empty plan, applied for real (transaction directory only).
+                let fx = Fx::new();
+                let plan = plan_of(&fx.check_json());
+                let run = run_stub(&fx.args("apply", &["--format", format]), mode);
+                assert_eq!(run.code, 3, "{ctx}: {}", run.stderr);
+                assert_post_success_stdout_failure(&run.stdout, &ctx);
+                assert!(
+                    run.stderr.starts_with(&format!(
+                        "error: apply completed with 0 host mutations (plan {plan}); failed to \
+                         write summary to stdout: "
+                    )),
+                    "{ctx}: {}",
+                    run.stderr
+                );
+                assert!(!run.stderr.contains("ALREADY MODIFIED"), "{ctx}");
+                assert_eq!(run.stderr.lines().count(), 1, "{ctx}: {}", run.stderr);
+                assert_eq!(fx.host_read("src/lib.rs"), "pub fn a() {}\n");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_dry_run_stdout_failure_reports_no_host_change() {
+        for mode in STUB_MODES {
+            for format in ["text", "json"] {
+                let ctx = format!("{mode:?} --format {format}");
+                let fx = Fx::new();
+                write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+                let run = run_stub(&fx.args("apply", &["--dry-run", "--format", format]), mode);
+                assert_eq!(run.code, 3, "{ctx}: {}", run.stderr);
+                assert_post_success_stdout_failure(&run.stdout, &ctx);
+                assert!(!fx.host.join("src/new.rs").exists(), "{ctx}");
+                assert!(
+                    run.stderr.starts_with(
+                        "error: dry-run succeeded (no changes written to the host); failed to \
+                         write summary to stdout: "
+                    ),
+                    "{ctx}: {}",
+                    run.stderr
+                );
+                assert!(!run.stderr.contains("ALREADY MODIFIED"), "{ctx}");
+                assert_eq!(run.stderr.lines().count(), 1, "{ctx}: {}", run.stderr);
+            }
+        }
+    }
+
+    #[test]
+    fn two_way_overwrite_warning_precedes_post_apply_stdout_failure() {
+        let fx = Fx::new();
+        write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n");
+        let plan = plan_of(&fx.check_json());
+        let args = fx.args(
+            "apply",
+            &[
+                "--allow-two-way-overwrite",
+                "--expect-plan",
+                &plan,
+                "--format",
+                "json",
+            ],
+        );
+        let run = run_stub(&args, StubMode::AlwaysFail);
+        assert_eq!(run.code, 3, "{}", run.stderr);
+        assert_post_success_stdout_failure(&run.stdout, "two-way");
+        assert_eq!(fx.host_read("src/lib.rs"), "pub fn b() {}\n");
+        let lines: Vec<&str> = run.stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", run.stderr);
+        assert_eq!(lines[0], format!("warning: {TWO_WAY_OVERWRITE_WARNING}"));
+        assert!(
+            lines[1].starts_with(&format!(
+                "error: phase-2 apply ALREADY MODIFIED the host (plan {plan}, 1 mutation(s))"
+            )),
+            "{}",
+            run.stderr
+        );
+    }
+
+    #[test]
+    fn baseline_stdout_failure_reports_already_written_manifest() {
+        for mode in STUB_MODES {
+            for format in ["text", "json"] {
+                let ctx = format!("{mode:?} --format {format}");
+                let fx = Fx::new();
+                let manifest = fx.tmp.path().join("baseline.json");
+                let args = [
+                    "baseline",
+                    "--to",
+                    s(&fx.host),
+                    "--out",
+                    s(&manifest),
+                    "--format",
+                    format,
+                ];
+                let run = run_stub(&args, mode);
+                assert_eq!(run.code, 3, "{ctx}: {}", run.stderr);
+                assert_post_success_stdout_failure(&run.stdout, &ctx);
+                // The manifest is complete and valid on disk.
+                let bytes = fs::read(&manifest).unwrap();
+                let parsed = BaselineManifest::from_json_bytes(&bytes, &Limits::default()).unwrap();
+                let digest = encode_hex(&parsed.manifest_sha256());
+                assert!(
+                    run.stderr.starts_with(&format!(
+                        "error: baseline manifest was ALREADY WRITTEN to \"{}\" (sha256 \
+                         {digest}); failed to write summary to stdout: ",
+                        s(&manifest)
+                    )),
+                    "{ctx}: {}",
+                    run.stderr
+                );
+                assert!(
+                    run.stderr
+                        .trim_end()
+                        .ends_with("(stdout may be empty or truncated)"),
+                    "{ctx}: {}",
+                    run.stderr
+                );
+                assert_eq!(run.stderr.lines().count(), 1, "{ctx}: {}", run.stderr);
+            }
+        }
+    }
+
+    // ---- A01 / H01: injected CleanupFailed and Phase2Failed ------------------------------
+
+    /// A real (empty) report to pass to [`apply_failure`].
+    fn sample_report() -> Report {
+        let fx = Fx::new();
+        let Command::Check(args) = parse_args(fx.args("check", &[])).unwrap() else {
+            panic!("expected check");
+        };
+        evaluate_inputs(&args, &ScanControls::default(), &Policy::default()).unwrap()
+    }
+
+    /// Runs [`apply_failure`] with `out` as `stdout`; returns the exit code and `stderr`.
+    fn apply_failure_into<W: Write>(
+        err: &ApplyError,
+        report: &Report,
+        format: OutputFormat,
+        out: &mut W,
+    ) -> (u8, String) {
+        let mut err_buf = Vec::new();
+        let code = {
+            let mut streams = Streams {
+                out,
+                err: &mut err_buf,
+            };
+            apply_failure(err, report, format, &mut streams).unwrap()
+        };
+        (code, String::from_utf8(err_buf).unwrap())
+    }
+
+    fn json_keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn cleanup_failed_reports_completed_phase2_and_txn_dir() {
+        let report = sample_report();
+        let txn = PathBuf::from("/host/.patchseal-tx-\u{202E}1\n");
+        let err = ApplyError::CleanupFailed {
+            backup_dir: txn.clone(),
+            detail: "EBUSY".into(),
+        };
+        let message = err.to_string();
+
+        // Text: two escaped stderr lines, nothing on stdout.
+        let mut out = Vec::new();
+        let (code, text_stderr) = apply_failure_into(&err, &report, OutputFormat::Text, &mut out);
+        assert_eq!(code, 3);
+        assert!(out.is_empty());
+        let lines: Vec<&str> = text_stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{text_stderr}");
+        assert!(
+            lines[0].starts_with(
+                "error: phase-2 apply completed, but transaction directory cleanup failed"
+            ),
+            "{text_stderr}"
+        );
+        assert!(lines[0].ends_with(": EBUSY"), "{text_stderr}");
+        assert_eq!(
+            lines[1],
+            "error: phase-2 apply completed; inspect remaining transaction path \
+             \"/host/.patchseal-tx-\\u{202E}1\\u{000A}\" manually before retrying"
+        );
+        assert!(!text_stderr.contains('\u{202E}'));
+
+        // JSON: identical stderr, exact error object on stdout.
+        let mut out = Vec::new();
+        let (code, stderr) = apply_failure_into(&err, &report, OutputFormat::Json, &mut out);
+        assert_eq!(code, 3);
+        assert_eq!(stderr, text_stderr);
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            json_keys(&json),
+            [
+                "error",
+                "phase2_completed",
+                "schema_version",
+                "txn_dir_to_inspect"
+            ]
+        );
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["error"], message.as_str());
+        assert_eq!(json["phase2_completed"], true);
+        assert_eq!(
+            json["txn_dir_to_inspect"],
+            "/host/.patchseal-tx-\u{202E}1\n"
+        );
+
+        // JSON with a broken stdout: one failing call, no retry, reported on stderr.
+        for mode in STUB_MODES {
+            let mut stub = StubOut::new(mode);
+            let (code, stderr) = apply_failure_into(&err, &report, OutputFormat::Json, &mut stub);
+            assert_eq!(code, 3, "{mode:?}");
+            assert_single_stdout_failure(&stub, &format!("{mode:?}"));
+            assert!(stderr.starts_with(&text_stderr), "{mode:?}: {stderr}");
+            let last = stderr.lines().last().unwrap();
+            assert!(
+                last.starts_with("error: failed to write JSON error to stdout: ")
+                    && last.ends_with("(stdout may be empty or truncated)"),
+                "{mode:?}: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 3, "{mode:?}: {stderr}");
+        }
+
+        // Text mode never touches stdout, even a broken one.
+        let mut stub = StubOut::new(StubMode::AlwaysFail);
+        let (code, _) = apply_failure_into(&err, &report, OutputFormat::Text, &mut stub);
+        assert_eq!(code, 3);
+        assert_eq!(stub.write_calls, 0);
+    }
+
+    #[test]
+    fn phase2_failed_json_schema_is_exact_for_both_rollback_outcomes() {
+        use patchseal_core::{RollbackFailure, RollbackStatus};
+
+        let report = sample_report();
+        let cases = [
+            (
+                RollbackStatus::Succeeded { restored_count: 2 },
+                "succeeded",
+                vec!["restored_count", "status"],
+            ),
+            (
+                RollbackStatus::PartialFailure {
+                    restored_count: 1,
+                    failed: vec![RollbackFailure {
+                        rel_path: "src/lib.rs".into(),
+                        reason: "EACCES".into(),
+                    }],
+                    backup_dir_preserved: PathBuf::from("/host/.patchseal-tx-2"),
+                },
+                "partial_failure",
+                vec!["backup_dir_preserved", "failed", "restored_count", "status"],
+            ),
+        ];
+        for (rollback, status, rollback_keys) in cases {
+            let err = ApplyError::Phase2Failed {
+                failed_action_index: 0,
+                cause: Box::new(ApplyError::TargetExists {
+                    rel_path: "src/x".into(),
+                }),
+                rollback: rollback.clone(),
+            };
+            let mut out = Vec::new();
+            let (code, text_stderr) =
+                apply_failure_into(&err, &report, OutputFormat::Text, &mut out);
+            assert_eq!(code, 3, "{status}");
+            assert!(out.is_empty(), "{status}");
+            assert!(
+                text_stderr.starts_with("error: phase-2 apply failed at action #0"),
+                "{status}: {text_stderr}"
+            );
+
+            let mut out = Vec::new();
+            let (code, stderr) = apply_failure_into(&err, &report, OutputFormat::Json, &mut out);
+            assert_eq!(code, 3, "{status}");
+            assert_eq!(stderr, text_stderr, "{status}");
+            let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(json_keys(&json), ["error", "rollback", "schema_version"]);
+            assert_eq!(json["schema_version"], 1);
+            assert_eq!(json["error"], err.to_string().as_str());
+            assert_eq!(json["rollback"]["status"], status);
+            assert_eq!(json_keys(&json["rollback"]), rollback_keys, "{status}");
+            assert_eq!(json["rollback"], serde_json::to_value(&rollback).unwrap());
+
+            for mode in STUB_MODES {
+                let mut stub = StubOut::new(mode);
+                let (code, stderr) =
+                    apply_failure_into(&err, &report, OutputFormat::Json, &mut stub);
+                assert_eq!(code, 3, "{status} {mode:?}");
+                assert_single_stdout_failure(&stub, &format!("{status} {mode:?}"));
+                assert!(stderr.starts_with(&text_stderr), "{status} {mode:?}");
+                assert!(
+                    stderr
+                        .lines()
+                        .last()
+                        .unwrap()
+                        .starts_with("error: failed to write JSON error to stdout: "),
+                    "{status} {mode:?}: {stderr}"
+                );
+            }
+        }
+    }
+
+    // ---- A04 / E2-A: --allow-two-way-overwrite --------------------------------------------
+
+    #[test]
+    fn two_way_overwrite_needs_opt_in_with_plan_digest_and_warns_only_on_real_apply() {
+        let fx = Fx::new();
+        write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n");
+        let plan = plan_of(&fx.check_json());
+        let refused = fx.apply(&[]);
+        assert_eq!(refused.code, 3);
+        assert!(
+            refused.stderr.contains("baseline manifest required")
+                && refused.stderr.contains("--allow-two-way-overwrite"),
+            "{}",
+            refused.stderr
+        );
+        let no_pin = fx.apply(&["--allow-two-way-overwrite"]);
+        assert_eq!(no_pin.code, 3);
+        assert!(no_pin.stderr.contains("--expect-plan"), "{}", no_pin.stderr);
+        assert_eq!(fx.host_read("src/lib.rs"), "pub fn a() {}\n");
+
+        let dry = fx.apply(&[
+            "--allow-two-way-overwrite",
+            "--expect-plan",
+            &plan,
+            "--dry-run",
+        ]);
+        assert_eq!(dry.code, 0, "{}", dry.stderr);
+        assert!(dry.stderr.is_empty(), "{}", dry.stderr);
+        assert_eq!(fx.host_read("src/lib.rs"), "pub fn a() {}\n");
+
+        let ok = fx.apply(&["--allow-two-way-overwrite", "--expect-plan", &plan]);
+        assert_eq!(ok.code, 0, "{}", ok.stderr);
+        assert_eq!(ok.stderr, format!("warning: {TWO_WAY_OVERWRITE_WARNING}\n"));
+        assert_eq!(fx.host_read("src/lib.rs"), "pub fn b() {}\n");
+
+        // Pure creations need no opt-in and print no warning.
+        let fresh = Fx::new();
+        write(&fresh.sandbox, "src/new.rs", "pub fn n() {}\n");
+        let created = fresh.apply(&[]);
+        assert_eq!(created.code, 0, "{}", created.stderr);
+        assert!(created.stderr.is_empty(), "{}", created.stderr);
+    }
+
+    #[test]
+    fn allow_two_way_overwrite_is_apply_only_and_never_read_from_approve_file() {
+        let check = run(&[
+            "check",
+            "--from",
+            "a",
+            "--to",
+            "b",
+            "--allow-two-way-overwrite",
+        ]);
+        assert_eq!(check.code, 3);
+        assert!(check.stderr.contains("--allow-two-way-overwrite"));
+        let Command::Apply(args) = parse_args([
+            "apply",
+            "--from",
+            "a",
+            "--to",
+            "b",
+            "--allow-two-way-overwrite",
+        ])
+        .unwrap() else {
+            panic!("expected apply");
+        };
+        assert!(args.allow_two_way_overwrite);
+        let Command::Apply(args) = parse_args(["apply", "--from", "a", "--to", "b"]).unwrap()
+        else {
+            panic!("expected apply");
+        };
+        assert!(!args.allow_two_way_overwrite);
+        assert!(
+            run(&["apply", "--help"])
+                .stdout
+                .contains("--allow-two-way-overwrite")
+        );
+
+        let fx = Fx::new();
+        write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n");
+        let plan = plan_of(&fx.check_json());
+        let smuggled =
+            format!("{{\"expect_plan_sha256\":\"{plan}\",\"allow_two_way_overwrite\":true}}");
+        let out = approve_file_apply(&fx, &smuggled);
+        assert_eq!(out.code, 3);
+        assert!(out.stderr.contains("unknown key"), "{}", out.stderr);
+        // A plan pin from the file alone does not opt in.
+        let pinned = format!("{{\"expect_plan_sha256\":\"{plan}\"}}");
+        let out = approve_file_apply(&fx, &pinned);
+        assert_eq!(out.code, 3);
+        assert!(
+            out.stderr.contains("baseline manifest required"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(fx.host_read("src/lib.rs"), "pub fn a() {}\n");
+        // The visible CLI flag plus the file's plan pin applies.
+        let path = fx.tmp.path().join("approve.json");
+        let ok = fx.apply(&["--approve-file", s(&path), "--allow-two-way-overwrite"]);
+        assert_eq!(ok.code, 0, "{}", ok.stderr);
+        assert_eq!(fx.host_read("src/lib.rs"), "pub fn b() {}\n");
+    }
+
+    #[test]
+    fn usage_documents_exit_3_classes() {
+        for args in [vec!["--help"], vec!["apply", "--help"]] {
+            let out = run(&args);
+            assert!(out.stdout.contains("EXIT CODES:"), "{args:?}");
+            for needle in [
+                "host unchanged",
+                "phase-2",
+                "rollback",
+                "check stderr/JSON before retrying",
+            ] {
+                assert!(out.stdout.contains(needle), "{args:?}: {needle}");
             }
         }
     }

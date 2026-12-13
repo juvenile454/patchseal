@@ -6,7 +6,9 @@
 //! 1. Acquire the cooperative root lock (held for the whole call) and verify root identity.
 //! 2. Verify the sealed plan: `plan_sha256` pinning, the strict approval matrix over **every**
 //!    sealed operation summary, the `TwoWayNoBaseline` prohibition of destructive actions
-//!    (deletions and renames), the sealed `TransferScope` for every physical action, and that no
+//!    (deletions and renames, always) and of overwriting or changing the mode of existing host
+//!    files (unless explicitly opted in via `ApprovalSet::allow_two_way_overwrite` with a pinned
+//!    `plan_sha256`), the sealed `TransferScope` for every physical action, and that no
 //!    action carries a [`BaseExpectation::Unchecked`] or an unsupported expectation kind. Then
 //!    re-verify the sealed evaluation context against the live host (evaluation root identity,
 //!    consulted host manifests, checked-absent manifests) using the sealed policy `Limits`.
@@ -139,8 +141,10 @@ pub fn apply_with_hooks(
     root.verify_identity()?;
 
     // Step 2: sealed plan digest, approval matrix, and static plan constraints.
+    // Approvals are verified first so that missing Quarantine/SemanticReview approvals are
+    // reported consistently before any `BaselineRequired` refusal from the static checks.
     verify_approvals(plan, approvals)?;
-    verify_plan_static(plan)?;
+    verify_plan_static(plan, approvals)?;
     let budget = Budget::from_limits(plan.limits());
 
     // Step 2b: live revalidation of the sealed evaluation context under the root lock
@@ -348,9 +352,21 @@ fn summarize(plan: &ApplyPlan, dry_run: bool) -> ApplySummary {
 // ----------------------------------------------------------------------------------------------
 
 /// Enforces `plan_sha256` pinning and the strict approval matrix over every sealed operation.
+///
+/// Any approval (`approve_semantic`, `approved_ops`) and the two-way overwrite opt-in
+/// (`allow_two_way_overwrite`) require a pinned `expect_plan_sha256`.
+///
+/// Missing approvals are reported with a deterministic, verdict-ordered precedence across
+/// **all** sealed operations (first matching operation within each class):
+/// 1. any non-approvable / `Verdict::Error` operation -> [`ApplyError::NotApprovable`];
+/// 2. any unpinned `Verdict::Quarantine` operation -> [`ApplyError::ApprovalRequired`];
+/// 3. any unapproved `Verdict::SemanticReview` operation ->
+///    [`ApplyError::SemanticApprovalRequired`].
 fn verify_approvals(plan: &ApplyPlan, approvals: &ApprovalSet) -> Result<(), ApplyError> {
     let plan_sha256 = plan.plan_sha256();
-    if (approvals.approve_semantic || !approvals.approved_ops.is_empty())
+    if (approvals.approve_semantic
+        || !approvals.approved_ops.is_empty()
+        || approvals.allow_two_way_overwrite)
         && approvals.expect_plan_sha256.is_none()
     {
         return Err(ApplyError::PlanDigestRequired);
@@ -380,27 +396,39 @@ fn verify_approvals(plan: &ApplyPlan, approvals: &ApprovalSet) -> Result<(), App
         });
     }
     let policy_pins: BTreeSet<[u8; 32]> = plan.policy_approved_ops().iter().copied().collect();
-    for op in plan.op_summaries() {
-        let pinned =
-            approvals.approved_ops.contains(&op.op_digest) || policy_pins.contains(&op.op_digest);
-        if !op.approvable || op.verdict == Verdict::Error {
-            return Err(ApplyError::NotApprovable {
-                rel_path: op.rel_path.clone(),
-                reason: "verdict is non-approvable Error".to_owned(),
-            });
-        }
-        if op.verdict == Verdict::Quarantine && !pinned {
-            return Err(ApplyError::ApprovalRequired {
-                rel_path: op.rel_path.clone(),
-                op_digest: encode_hex(&op.op_digest),
-                tier: op.tier.as_str().to_owned(),
-            });
-        }
-        if op.verdict == Verdict::SemanticReview && !(approvals.approve_semantic || pinned) {
-            return Err(ApplyError::SemanticApprovalRequired {
-                plan_sha256: encode_hex(&plan_sha256),
-            });
-        }
+    let pinned =
+        |digest: &[u8; 32]| approvals.approved_ops.contains(digest) || policy_pins.contains(digest);
+    let ops = plan.op_summaries();
+    // Precedence 1: non-approvable `Error` operations always win.
+    if let Some(op) = ops
+        .iter()
+        .find(|op| !op.approvable || op.verdict == Verdict::Error)
+    {
+        return Err(ApplyError::NotApprovable {
+            rel_path: op.rel_path.clone(),
+            reason: "verdict is non-approvable Error".to_owned(),
+        });
+    }
+    // Precedence 2: any unpinned `Quarantine` operation, regardless of its position relative to
+    // `SemanticReview` operations.
+    if let Some(op) = ops
+        .iter()
+        .find(|op| op.verdict == Verdict::Quarantine && !pinned(&op.op_digest))
+    {
+        return Err(ApplyError::ApprovalRequired {
+            rel_path: op.rel_path.clone(),
+            op_digest: encode_hex(&op.op_digest),
+            tier: op.tier.as_str().to_owned(),
+        });
+    }
+    // Precedence 3: unapproved `SemanticReview` operations.
+    if ops.iter().any(|op| {
+        op.verdict == Verdict::SemanticReview
+            && !(approvals.approve_semantic || pinned(&op.op_digest))
+    }) {
+        return Err(ApplyError::SemanticApprovalRequired {
+            plan_sha256: encode_hex(&plan_sha256),
+        });
     }
     // Defense in depth: every physical action must belong to an approved sealed operation.
     for action in plan.actions() {
@@ -422,15 +450,32 @@ fn verify_approvals(plan: &ApplyPlan, approvals: &ApprovalSet) -> Result<(), App
 }
 
 /// Enforces plan constraints that do not depend on host state.
-fn verify_plan_static(plan: &ApplyPlan) -> Result<(), ApplyError> {
-    if plan.sync_mode() == SyncMode::TwoWayNoBaseline
-        && plan.actions().iter().any(|a| a.kind.is_destructive())
-    {
-        return Err(ApplyError::Gate(GateError::BaselineRequired(
-            "destructive operations (deletions and renames) require a complete \
-             BaselineManifest (three-way sync)"
-                .to_owned(),
-        )));
+///
+/// Under [`SyncMode::TwoWayNoBaseline`]:
+/// - destructive actions (deletions and renames) are **always** refused with
+///   [`GateError::BaselineRequired`], even with `allow_two_way_overwrite`;
+/// - overwriting or changing the mode of existing host files
+///   ([`PlannedActionKind::is_existing_target_mutation`]) is refused with
+///   [`GateError::BaselineRequired`] unless `approvals.allow_two_way_overwrite` is set (whose
+///   plan-digest requirement is enforced by [`verify_approvals`]);
+/// - pure creations (`WriteFile` with `MustNotExist`, `CreateDir`) remain allowed.
+fn verify_plan_static(plan: &ApplyPlan, approvals: &ApprovalSet) -> Result<(), ApplyError> {
+    if plan.sync_mode() == SyncMode::TwoWayNoBaseline {
+        if plan.actions().iter().any(|a| a.kind.is_destructive()) {
+            return Err(ApplyError::Gate(GateError::BaselineRequired(
+                "destructive operations (deletions and renames) require a complete \
+                 BaselineManifest (three-way sync)"
+                    .to_owned(),
+            )));
+        }
+        if !approvals.allow_two_way_overwrite && plan.has_existing_target_mutations() {
+            return Err(ApplyError::Gate(GateError::BaselineRequired(
+                "overwriting or changing the mode of existing host files without a \
+                 BaselineManifest requires --baseline (recommended) or explicit opt-in via \
+                 --allow-two-way-overwrite with --expect-plan <plan_sha256>"
+                    .to_owned(),
+            )));
+        }
     }
     verify_scope(plan)?;
     for action in plan.actions() {
@@ -1739,6 +1784,7 @@ mod tests {
                 .filter(|op| op.verdict == Verdict::Quarantine)
                 .map(|op| op.op_digest)
                 .collect(),
+            allow_two_way_overwrite: false,
         }
     }
 
@@ -1908,6 +1954,7 @@ mod tests {
         assert_eq!(summary.dirs_created, 2); // bin, newdir
         assert_eq!(summary.modes_changed, 1);
         assert_eq!(summary.renames_applied, 1);
+        assert_eq!(summary.host_mutation_count(), 4 + 4 + 2 + 2 + 1 + 1);
 
         assert!(!fx.exists("old.txt") && !fx.exists("olddir") && !fx.exists("link"));
         assert_eq!(fx.read("over.txt"), b"v2");
@@ -2051,6 +2098,7 @@ mod tests {
             expect_plan_sha256: Some(plan.plan_sha256()),
             approve_semantic: false,
             approved_ops: [plan.op_summaries()[0].op_digest].into_iter().collect(),
+            allow_two_way_overwrite: false,
         };
         apply(&fx.root(), &plan, &approvals, false).unwrap();
         assert_eq!(fx.mode("run.sh"), 0o755);
@@ -2093,6 +2141,7 @@ mod tests {
             expect_plan_sha256: Some(plan.plan_sha256()),
             approve_semantic: false,
             approved_ops: [digest, [0xEE; 32]].into_iter().collect(),
+            allow_two_way_overwrite: false,
         };
         let err = apply(&root, &plan, &unknown, false).unwrap_err();
         assert!(
@@ -2105,6 +2154,7 @@ mod tests {
             expect_plan_sha256: Some(plan.plan_sha256()),
             approve_semantic: false,
             approved_ops: [digest].into_iter().collect(),
+            allow_two_way_overwrite: false,
         };
         apply(&root, &plan, &pinned, false).unwrap();
         assert_eq!(fx.read(".github/workflows/ci.yml"), b"on: push\njobs: {}\n");
@@ -2154,6 +2204,7 @@ mod tests {
             expect_plan_sha256: Some([1u8; 32]),
             approve_semantic: true,
             approved_ops: [digest].into_iter().collect(),
+            allow_two_way_overwrite: false,
         };
         let err = apply(&fx.root(), &plan, &approvals, false).unwrap_err();
         assert!(matches!(err, ApplyError::NotApprovable { .. }), "{err:?}");
@@ -3040,6 +3091,420 @@ mod tests {
             "{err:?}"
         );
         assert!(!fx.exists("node_modules"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    // ----- E2-A: two-way mode without baseline ------------------------------------------------
+
+    fn two_way_plan(fx: &Fx, ops: Vec<DeltaOp>) -> ApplyPlan {
+        let report = fx.evaluate_with(SyncMode::TwoWayNoBaseline, ops, &Policy::default());
+        assert_eq!(report.sync_mode, SyncMode::TwoWayNoBaseline);
+        plan_of(&report)
+    }
+
+    /// [`approve_all`] plus the explicit two-way overwrite opt-in.
+    fn approve_all_two_way_overwrite(plan: &ApplyPlan) -> ApprovalSet {
+        ApprovalSet {
+            allow_two_way_overwrite: true,
+            ..approve_all(plan)
+        }
+    }
+
+    fn assert_baseline_required(err: &ApplyError) {
+        assert!(
+            matches!(err, ApplyError::Gate(GateError::BaselineRequired(_))),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn e2a_two_way_overwrite_of_existing_file_requires_baseline_or_opt_in() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o644);
+        let plan = two_way_plan(
+            &fx,
+            vec![upsert("a.txt", b"new", 0o644, fx.file_exp("a.txt"))],
+        );
+        assert_eq!(plan.verdict(), Verdict::Allow);
+        assert!(plan.has_existing_target_mutations());
+        let root = fx.root();
+
+        for dry_run in [true, false] {
+            // Neither the default approvals nor a pinned plan without the opt-in suffice.
+            for approvals in [ApprovalSet::default(), approve_all(&plan)] {
+                let err = apply(&root, &plan, &approvals, dry_run).unwrap_err();
+                assert_baseline_required(&err);
+                let ApplyError::Gate(GateError::BaselineRequired(msg)) = &err else {
+                    unreachable!()
+                };
+                assert!(msg.contains("--allow-two-way-overwrite"), "{msg}");
+                assert!(msg.contains("--expect-plan"), "{msg}");
+            }
+            // Opt-in without a pinned plan digest.
+            let unpinned = ApprovalSet {
+                allow_two_way_overwrite: true,
+                ..ApprovalSet::default()
+            };
+            let err = apply(&root, &plan, &unpinned, dry_run).unwrap_err();
+            assert!(matches!(err, ApplyError::PlanDigestRequired), "{err:?}");
+            assert!(err.to_string().contains("--allow-two-way-overwrite"));
+            assert_eq!(fx.read("a.txt"), b"orig");
+            assert!(fx.txn_leftovers().is_empty());
+        }
+
+        // Opt-in with a pinned plan digest: dry run verifies only, real apply overwrites.
+        let opted_in = approve_all_two_way_overwrite(&plan);
+        let summary = apply(&root, &plan, &opted_in, true).unwrap();
+        assert!(summary.dry_run);
+        assert_eq!(fx.read("a.txt"), b"orig");
+        let summary = apply(&root, &plan, &opted_in, false).unwrap();
+        assert_eq!(summary.files_written, 1);
+        assert_eq!(summary.host_mutation_count(), 1);
+        assert_eq!(fx.read("a.txt"), b"new");
+        assert_eq!(fx.mode("a.txt"), 0o644);
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn e2a_two_way_mode_change_requires_baseline_or_opt_in() {
+        let fx = Fx::new();
+        fx.write("run.sh", b"#!/bin/sh\necho hi\n", 0o644);
+        let plan = two_way_plan(
+            &fx,
+            vec![DeltaOp::ModeChange {
+                rel_path: RawPath::from("run.sh"),
+                old_mode: 0o644,
+                new_mode: 0o755,
+                expected: fx.file_exp("run.sh"),
+            }],
+        );
+        assert!(
+            plan.actions()
+                .iter()
+                .all(|a| matches!(a.kind, PlannedActionKind::SetMode { .. }))
+        );
+        assert!(plan.has_existing_target_mutations());
+        let root = fx.root();
+
+        for dry_run in [true, false] {
+            // Fully approved (plan pin + semantic/pins) but without the opt-in.
+            let err = apply(&root, &plan, &approve_all(&plan), dry_run).unwrap_err();
+            assert_baseline_required(&err);
+            let unpinned = ApprovalSet {
+                approve_semantic: true,
+                allow_two_way_overwrite: true,
+                ..ApprovalSet::default()
+            };
+            let err = apply(&root, &plan, &unpinned, dry_run).unwrap_err();
+            assert!(matches!(err, ApplyError::PlanDigestRequired), "{err:?}");
+            assert_eq!(fx.mode("run.sh"), 0o644);
+            assert!(fx.txn_leftovers().is_empty());
+        }
+
+        let opted_in = approve_all_two_way_overwrite(&plan);
+        apply(&root, &plan, &opted_in, true).unwrap();
+        assert_eq!(fx.mode("run.sh"), 0o644);
+        let summary = apply(&root, &plan, &opted_in, false).unwrap();
+        assert_eq!(summary.modes_changed, 1);
+        assert_eq!(summary.host_mutation_count(), 1);
+        assert_eq!(fx.mode("run.sh"), 0o755);
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn e2a_two_way_destructive_actions_require_baseline_even_with_opt_in() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"a", 0o644);
+        let kinds = [
+            PlannedActionKind::DeleteFile {
+                rel_path: rel("a.txt"),
+                expected: fx.file_exp("a.txt"),
+            },
+            PlannedActionKind::Rename {
+                from: rel("a.txt"),
+                to: rel("b.txt"),
+                expected_from: fx.file_exp("a.txt"),
+                expected_to: BaseExpectation::MustNotExist,
+            },
+        ];
+        for kind in kinds {
+            let plan = sealed(SyncMode::TwoWayNoBaseline, kind);
+            let approvals = ApprovalSet {
+                expect_plan_sha256: Some(plan.plan_sha256()),
+                allow_two_way_overwrite: true,
+                ..ApprovalSet::default()
+            };
+            for dry_run in [true, false] {
+                let err = apply(&fx.root(), &plan, &approvals, dry_run).unwrap_err();
+                assert_baseline_required(&err);
+            }
+        }
+        assert_eq!(fx.read("a.txt"), b"a");
+        assert!(!fx.exists("b.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn e2a_two_way_pure_creations_need_neither_baseline_nor_opt_in() {
+        let fx = Fx::new();
+        let plan = two_way_plan(
+            &fx,
+            vec![
+                DeltaOp::CreateDir {
+                    rel_path: RawPath::from("newdir"),
+                    expected: BaseExpectation::MustNotExist,
+                },
+                upsert("newdir/a.txt", b"a", 0o644, BaseExpectation::MustNotExist),
+                upsert("b.txt", b"b", 0o644, BaseExpectation::MustNotExist),
+            ],
+        );
+        assert_eq!(plan.verdict(), Verdict::Allow);
+        assert!(!plan.has_existing_target_mutations());
+        let root = fx.root();
+
+        let summary = apply(&root, &plan, &ApprovalSet::default(), true).unwrap();
+        assert!(summary.dry_run);
+        assert!(!fx.exists("newdir") && !fx.exists("b.txt"));
+        let summary = apply(&root, &plan, &ApprovalSet::default(), false).unwrap();
+        assert_eq!(summary.files_written, 2);
+        assert_eq!(summary.dirs_created, 1);
+        assert_eq!(summary.host_mutation_count(), 3);
+        assert_eq!(fx.read("newdir/a.txt"), b"a");
+        assert_eq!(fx.read("b.txt"), b"b");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn e2a_missing_approvals_are_reported_before_baseline_required() {
+        // SemanticReview existing-file mode change.
+        let fx = Fx::new();
+        fx.write("run.sh", b"#!/bin/sh\necho hi\n", 0o644);
+        let semantic = two_way_plan(
+            &fx,
+            vec![DeltaOp::ModeChange {
+                rel_path: RawPath::from("run.sh"),
+                old_mode: 0o644,
+                new_mode: 0o755,
+                expected: fx.file_exp("run.sh"),
+            }],
+        );
+        assert_eq!(semantic.verdict(), Verdict::SemanticReview);
+        for dry_run in [true, false] {
+            let err = apply(&fx.root(), &semantic, &ApprovalSet::default(), dry_run).unwrap_err();
+            assert!(
+                matches!(err, ApplyError::SemanticApprovalRequired { .. }),
+                "{err:?}"
+            );
+        }
+        assert_eq!(fx.mode("run.sh"), 0o644);
+
+        // Quarantine existing-file overwrite.
+        let fx = Fx::new();
+        fx.write(".github/workflows/ci.yml", b"on: push\n", 0o644);
+        let quarantine = two_way_plan(
+            &fx,
+            vec![upsert(
+                ".github/workflows/ci.yml",
+                b"on: push\njobs: {}\n",
+                0o644,
+                fx.file_exp(".github/workflows/ci.yml"),
+            )],
+        );
+        assert_eq!(quarantine.verdict(), Verdict::Quarantine);
+        let root = fx.root();
+        let semantic_only = ApprovalSet {
+            expect_plan_sha256: Some(quarantine.plan_sha256()),
+            approve_semantic: true,
+            ..ApprovalSet::default()
+        };
+        for dry_run in [true, false] {
+            for approvals in [ApprovalSet::default(), semantic_only.clone()] {
+                let err = apply(&root, &quarantine, &approvals, dry_run).unwrap_err();
+                assert!(
+                    matches!(err, ApplyError::ApprovalRequired { .. }),
+                    "{err:?}"
+                );
+            }
+            // Pinned, but no opt-in: only now does the baseline gate apply.
+            let err = apply(&root, &quarantine, &approve_all(&quarantine), dry_run).unwrap_err();
+            assert_baseline_required(&err);
+        }
+        assert_eq!(fx.read(".github/workflows/ci.yml"), b"on: push\n");
+        apply(
+            &root,
+            &quarantine,
+            &approve_all_two_way_overwrite(&quarantine),
+            false,
+        )
+        .unwrap();
+        assert_eq!(fx.read(".github/workflows/ci.yml"), b"on: push\njobs: {}\n");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    // ----- H01: mixed-verdict approval precedence ---------------------------------------------
+
+    /// Seals an action-free plan with the given operation summaries (in this exact order).
+    fn sealed_summaries(verdict: Verdict, summaries: Vec<SealedOpSummary>) -> ApplyPlan {
+        ApplyPlan::seal(
+            [4u8; 32],
+            verdict,
+            three_way(),
+            TransferScope::default(),
+            [0u8; 32],
+            Limits::default(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            vec![],
+            summaries,
+            vec![],
+        )
+    }
+
+    fn op_summary(index: usize, digest: [u8; 32], verdict: Verdict, tier: Tier) -> SealedOpSummary {
+        SealedOpSummary {
+            op_index: index,
+            rel_path: format!("op{index}.txt"),
+            op_digest: digest,
+            verdict,
+            tier,
+            approvable: verdict != Verdict::Error,
+        }
+    }
+
+    #[test]
+    fn h01_quarantine_wins_over_earlier_semantic_review() {
+        let fx = Fx::new();
+        let (semantic, quarantine) = ([0x51; 32], [0x52; 32]);
+        let plan = sealed_summaries(
+            Verdict::Quarantine,
+            vec![
+                op_summary(0, semantic, Verdict::SemanticReview, Tier::SemanticReview),
+                op_summary(1, quarantine, Verdict::Quarantine, Tier::QuarantineHard),
+            ],
+        );
+        let root = fx.root();
+        let pinned_plan = Some(plan.plan_sha256());
+
+        // Nothing approved: the Quarantine op wins (exit 2), not SemanticReview (exit 1).
+        let err = apply(&root, &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(&err, ApplyError::ApprovalRequired { op_digest, .. }
+                if *op_digest == encode_hex(&quarantine)),
+            "{err:?}"
+        );
+        // Semantic approval alone still leaves the Quarantine op unapproved.
+        let semantic_only = ApprovalSet {
+            expect_plan_sha256: pinned_plan,
+            approve_semantic: true,
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &semantic_only, false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::ApprovalRequired { .. }),
+            "{err:?}"
+        );
+        // Quarantine pinned without semantic approval: SemanticApprovalRequired (exit 1).
+        let quarantine_only = ApprovalSet {
+            expect_plan_sha256: pinned_plan,
+            approved_ops: [quarantine].into_iter().collect(),
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &quarantine_only, false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::SemanticApprovalRequired { .. }),
+            "{err:?}"
+        );
+        // Both approved (semantic flag or exact pin).
+        let both = ApprovalSet {
+            approve_semantic: true,
+            ..quarantine_only.clone()
+        };
+        apply(&root, &plan, &both, false).unwrap();
+        let both_pinned = ApprovalSet {
+            expect_plan_sha256: pinned_plan,
+            approved_ops: [semantic, quarantine].into_iter().collect(),
+            ..ApprovalSet::default()
+        };
+        apply(&root, &plan, &both_pinned, true).unwrap();
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn h01_non_approvable_error_wins_over_earlier_quarantine_and_semantic() {
+        let fx = Fx::new();
+        let plan = sealed_summaries(
+            Verdict::Quarantine,
+            vec![
+                op_summary(0, [0x61; 32], Verdict::SemanticReview, Tier::SemanticReview),
+                op_summary(1, [0x62; 32], Verdict::Quarantine, Tier::QuarantineHard),
+                op_summary(2, [0x63; 32], Verdict::Error, Tier::StructuralError),
+            ],
+        );
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(&err, ApplyError::NotApprovable { rel_path, .. } if rel_path == "op2.txt"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn h01_first_unpinned_quarantine_is_reported_deterministically() {
+        let fx = Fx::new();
+        let (q1, q2) = ([0x71; 32], [0x72; 32]);
+        let plan = sealed_summaries(
+            Verdict::Quarantine,
+            vec![
+                op_summary(0, [0x70; 32], Verdict::SemanticReview, Tier::SemanticReview),
+                op_summary(1, q1, Verdict::Quarantine, Tier::QuarantineHard),
+                op_summary(2, q2, Verdict::Quarantine, Tier::AgentInstruction),
+            ],
+        );
+        let root = fx.root();
+        let err = apply(&root, &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(&err, ApplyError::ApprovalRequired { op_digest, .. }
+                if *op_digest == encode_hex(&q1)),
+            "{err:?}"
+        );
+        let first_pinned = ApprovalSet {
+            expect_plan_sha256: Some(plan.plan_sha256()),
+            approve_semantic: true,
+            approved_ops: [q1].into_iter().collect(),
+            ..ApprovalSet::default()
+        };
+        let err = apply(&root, &plan, &first_pinned, false).unwrap_err();
+        assert!(
+            matches!(&err, ApplyError::ApprovalRequired { op_digest, .. }
+                if *op_digest == encode_hex(&q2)),
+            "{err:?}"
+        );
+    }
+
+    // ----- A01: host mutation count -----------------------------------------------------------
+
+    #[test]
+    fn a01_verify_only_create_dir_counts_as_action_but_not_as_host_mutation() {
+        let fx = Fx::new();
+        fx.mkdir("d");
+        let plan = sealed(
+            three_way(),
+            PlannedActionKind::CreateDir {
+                rel_path: rel("d"),
+                expected: BaseExpectation::MustBeDir,
+            },
+        );
+        for dry_run in [true, false] {
+            let summary = apply(&fx.root(), &plan, &ApprovalSet::default(), dry_run).unwrap();
+            assert_eq!(summary.applied_actions, 1);
+            assert_eq!(summary.dirs_created, 0);
+            assert_eq!(summary.host_mutation_count(), 0);
+        }
+        assert!(std::fs::symlink_metadata(fx.path("d")).unwrap().is_dir());
         assert!(fx.txn_leftovers().is_empty());
     }
 }

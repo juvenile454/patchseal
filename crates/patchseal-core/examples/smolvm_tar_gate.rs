@@ -260,6 +260,7 @@ fn main() -> Result<()> {
         expect_plan_sha256: Some(plan.plan_sha256()),
         approved_ops: reviewed_ops,
         approve_semantic: false,
+        allow_two_way_overwrite: false,
     };
     let dry_run = true;
     let summary = apply(&root, plan, &approvals, dry_run)?;

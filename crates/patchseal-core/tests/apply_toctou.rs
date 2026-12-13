@@ -312,6 +312,7 @@ fn approve_all(plan: &ApplyPlan) -> ApprovalSet {
             .filter(|op| op.verdict == Verdict::Quarantine)
             .map(|op| op.op_digest)
             .collect(),
+        allow_two_way_overwrite: false,
     }
 }
 
@@ -829,6 +830,7 @@ fn scenario_f1_three_way_dir_delta_preserves_concurrent_host_edits() {
         expect_plan_sha256: Some(plan.plan_sha256()),
         approve_semantic: true,
         approved_ops: std::collections::BTreeSet::new(),
+        allow_two_way_overwrite: false,
     };
     let summary = apply(&open_root(&pair), &plan, &approvals, false).unwrap();
     assert!(!summary.dry_run);
@@ -1095,6 +1097,7 @@ fn g_quarantine_pin_matrix(policy: &Policy) {
         expect_plan_sha256: Some(plan_sha),
         approve_semantic: true,
         approved_ops: std::collections::BTreeSet::new(),
+        allow_two_way_overwrite: false,
     };
     let err = apply(&root, &plan, &semantic_only, false).unwrap_err();
     assert!(
@@ -1108,6 +1111,7 @@ fn g_quarantine_pin_matrix(policy: &Policy) {
         expect_plan_sha256: None,
         approve_semantic: false,
         approved_ops: [digest].into_iter().collect(),
+        allow_two_way_overwrite: false,
     };
     let err = apply(&root, &plan, &pin_without_plan, false).unwrap_err();
     assert!(matches!(err, ApplyError::PlanDigestRequired), "{err:?}");
@@ -1117,6 +1121,7 @@ fn g_quarantine_pin_matrix(policy: &Policy) {
         expect_plan_sha256: Some([0xAB; 32]),
         approve_semantic: false,
         approved_ops: [digest].into_iter().collect(),
+        allow_two_way_overwrite: false,
     };
     let err = apply(&root, &plan, &wrong_plan, false).unwrap_err();
     assert!(
@@ -1130,6 +1135,7 @@ fn g_quarantine_pin_matrix(policy: &Policy) {
         expect_plan_sha256: Some(plan_sha),
         approve_semantic: false,
         approved_ops: [[0xEE; 32]].into_iter().collect(),
+        allow_two_way_overwrite: false,
     };
     let err = apply(&root, &plan, &unknown_pin, false).unwrap_err();
     assert!(
@@ -1148,6 +1154,7 @@ fn g_quarantine_pin_matrix(policy: &Policy) {
         expect_plan_sha256: Some(plan_sha),
         approve_semantic: false,
         approved_ops: [digest].into_iter().collect(),
+        allow_two_way_overwrite: false,
     };
     let summary = apply(&root, &plan, &exact, false).unwrap();
     assert_eq!(summary.plan_sha256, plan_sha);
@@ -1253,6 +1260,7 @@ fn g_host_ref_manifest_invalidates_stale_plan_pin(policy: &Policy) {
         expect_plan_sha256: Some(plan_sha256_1),
         approve_semantic: false,
         approved_ops: plan_2.op_summaries().iter().map(|o| o.op_digest).collect(),
+        allow_two_way_overwrite: false,
     };
     let err = apply(&open_root(&pair), &plan_2, &stale, false).unwrap_err();
     assert!(

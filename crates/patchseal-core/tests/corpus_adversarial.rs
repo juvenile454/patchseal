@@ -219,6 +219,17 @@ fn approve_reviewed(plan: &ApplyPlan) -> ApprovalSet {
         expect_plan_sha256: Some(plan.plan_sha256()),
         approve_semantic: false,
         approved_ops: reviewed_digests(plan),
+        allow_two_way_overwrite: false,
+    }
+}
+
+/// Like [`approve_reviewed`], plus the explicit two-way overwrite opt-in
+/// (`--allow-two-way-overwrite`) needed to replace existing host files without a baseline.
+#[cfg(feature = "apply")]
+fn approve_reviewed_two_way_overwrite(plan: &ApplyPlan) -> ApprovalSet {
+    ApprovalSet {
+        allow_two_way_overwrite: true,
+        ..approve_reviewed(plan)
     }
 }
 
@@ -2401,6 +2412,7 @@ fn b24_gitmodules_symlink_never_reaches_apply_even_with_pins() {
             expect_plan_sha256: Some(plan.plan_sha256()),
             approve_semantic: false,
             approved_ops: [digest].into_iter().collect(),
+            allow_two_way_overwrite: false,
         };
         let err = apply(&root, plan, &approvals, false).unwrap_err();
         assert!(
@@ -2457,6 +2469,7 @@ fn b25_approval_pins_bind_content_and_plan() {
         expect_plan_sha256: Some(swapped_plan.plan_sha256()),
         approve_semantic: false,
         approved_ops: [reviewed_digest].into_iter().collect(),
+        allow_two_way_overwrite: false,
     };
     let err = apply(&root, swapped_plan, &stale_pin, false).unwrap_err();
     assert!(
@@ -2526,7 +2539,10 @@ fn b25_plan_binds_host_ref_manifests() {
         "{:?}",
         reviewed_plan.host_ref_manifests()
     );
-    let approvals = approve_reviewed(reviewed_plan);
+    // `dir_eval` is two-way and `scripts/setup.js` already exists on the host, so the reviewer
+    // must also opt into the two-way overwrite (bound to the pinned plan digest); this test is
+    // about host-manifest binding, not the two-way overwrite gate.
+    let approvals = approve_reviewed_two_way_overwrite(reviewed_plan);
 
     // The consulted host manifest changes after review (identically on both sides, so the
     // delta itself still contains only `scripts/setup.js`).
@@ -2564,7 +2580,13 @@ fn b25_plan_binds_host_ref_manifests() {
     );
 
     // A fresh review applies.
-    apply(&root, fresh_plan, &approve_reviewed(fresh_plan), false).unwrap();
+    apply(
+        &root,
+        fresh_plan,
+        &approve_reviewed_two_way_overwrite(fresh_plan),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         fs::read(pair.host.join("scripts/setup.js")).unwrap(),
         SETUP_POST

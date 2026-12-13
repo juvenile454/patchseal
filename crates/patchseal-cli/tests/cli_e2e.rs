@@ -245,9 +245,23 @@ impl Fx {
 
     /// `check --format json` (any exit code), parsed.
     fn check_json(&self) -> (Out, Value) {
-        let out = self.cmd("check", &["--format", "json"]);
+        self.check_json_with(&[])
+    }
+
+    /// `check --format json <extra...>` (any exit code), parsed.
+    fn check_json_with(&self, extra: &[&str]) -> (Out, Value) {
+        let mut args = vec!["--format", "json"];
+        args.extend_from_slice(extra);
+        let out = self.cmd("check", &args);
         let report = out.json();
         (out, report)
+    }
+
+    /// Captures a trusted baseline of the current host (outside both trees) and returns it.
+    fn baseline(&self) -> PathBuf {
+        let manifest = self.tmp.path().join("fx-baseline.json");
+        run(&["baseline", "--to", s(&self.host), "--out", s(&manifest)]).assert_code(0);
+        manifest
     }
 }
 
@@ -690,26 +704,34 @@ fn e2e_tar_stdin_empty_stream_is_exit_3() {
 #[test]
 fn e2e_exit_1_semantic_review_requires_pinned_plan_and_approval() {
     let fx = Fx::semantic();
+    // `run.sh` exists on the host: its mode change needs a baseline (three-way sync).
+    let manifest = fx.baseline();
+    let b = ["--baseline", s(&manifest)];
+    let apply = |extra: &[&str]| -> Out {
+        let mut args = b.to_vec();
+        args.extend_from_slice(extra);
+        fx.cmd("apply", &args)
+    };
 
-    let text = fx.cmd("check", &[]);
+    let text = fx.cmd("check", &b);
     text.assert_code(1);
     assert!(text.stdout.contains("Verdict: SEMANTIC_REVIEW (exit 1)"));
     assert!(text.stderr.is_empty());
 
-    let (out, report) = fx.check_json();
+    let (out, report) = fx.check_json_with(&b);
     out.assert_code(1);
     assert_eq!(report["verdict"], "semantic_review");
     let plan = plan_of(&report);
 
     // Without approval: report on stdout, hint on stderr, nothing applied.
-    let unapproved = fx.cmd("apply", &[]);
+    let unapproved = apply(&[]);
     unapproved.assert_code(1);
     assert!(unapproved.stdout.contains("SEMANTIC_REVIEW"));
     assert!(unapproved.stderr.contains("--approve-semantic"));
     assert_eq!(mode_of(&fx.host, "run.sh"), 0o644);
 
     // Approval without a pinned plan digest fails closed.
-    let no_plan = fx.cmd("apply", &["--approve-semantic"]);
+    let no_plan = apply(&["--approve-semantic"]);
     no_plan.assert_code(3);
     assert!(
         no_plan.stderr.contains("--expect-plan"),
@@ -720,12 +742,12 @@ fn e2e_exit_1_semantic_review_requires_pinned_plan_and_approval() {
 
     // A wrong plan digest is rejected as well.
     let wrong = "0".repeat(64);
-    let mismatch = fx.cmd("apply", &["--expect-plan", &wrong, "--approve-semantic"]);
+    let mismatch = apply(&["--expect-plan", &wrong, "--approve-semantic"]);
     mismatch.assert_code(3);
     assert!(mismatch.stderr.contains("mismatch"), "{}", mismatch.stderr);
     assert_eq!(mode_of(&fx.host, "run.sh"), 0o644);
 
-    let ok = fx.cmd("apply", &["--expect-plan", &plan, "--approve-semantic"]);
+    let ok = apply(&["--expect-plan", &plan, "--approve-semantic"]);
     ok.assert_code(0);
     assert!(ok.stderr.is_empty(), "stderr: {}", ok.stderr);
     assert_eq!(mode_of(&fx.host, "run.sh"), 0o755);
@@ -888,9 +910,11 @@ fn e2e_approve_file_flow_and_rejections() {
         "{\"version\":\"2.0.0\"}\n"
     );
 
-    // `approve_semantic` is honoured from the file as well.
+    // `approve_semantic` is honoured from the file as well (with a baseline, because the
+    // semantic mode change targets an existing host file).
     let sem = Fx::semantic();
-    let (_, sem_report) = sem.check_json();
+    let sem_baseline = sem.baseline();
+    let (_, sem_report) = sem.check_json_with(&["--baseline", s(&sem_baseline)]);
     let sem_file = write_approve_file(
         &sem,
         "semantic.json",
@@ -901,8 +925,16 @@ fn e2e_approve_file_flow_and_rejections() {
         .to_string()
         .as_bytes(),
     );
-    sem.cmd("apply", &["--approve-file", s(&sem_file)])
-        .assert_code(0);
+    sem.cmd(
+        "apply",
+        &[
+            "--baseline",
+            s(&sem_baseline),
+            "--approve-file",
+            s(&sem_file),
+        ],
+    )
+    .assert_code(0);
     assert_eq!(mode_of(&sem.host, "run.sh"), 0o755);
 }
 
@@ -1786,4 +1818,779 @@ fn e2e_fifo_control_and_tar_files_fail_immediately() {
         std::os::unix::fs::FileTypeExt::is_fifo(&fs::symlink_metadata(&fifo).unwrap().file_type()),
         "the FIFO itself must be left untouched"
     );
+}
+
+// ---- A01: post-mutation stdout failures on the real binary -----------------------------------
+
+/// Runs `patchseal` with `stdout` connected to `stdout`; returns `(exit code, stderr)`.
+fn run_with_stdout(args: &[&str], stdout: Stdio) -> (i32, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_patchseal"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("failed to spawn patchseal");
+    (
+        output.status.code().expect("patchseal killed by a signal"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A `stdout` whose read end is already closed: every write fails with `EPIPE`.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().expect("failed to create a pipe");
+    drop(reader);
+    Stdio::from(writer)
+}
+
+/// Opens `/dev/full` for writing (every write fails with `ENOSPC`), if available.
+fn dev_full() -> Option<fs::File> {
+    fs::OpenOptions::new().write(true).open("/dev/full").ok()
+}
+
+/// A named factory for a broken `stdout`.
+type BrokenSink = (&'static str, fn() -> Stdio);
+
+/// `/dev/full` as `stdout` (only called after [`dev_full`] succeeded once).
+fn dev_full_stdout() -> Stdio {
+    Stdio::from(dev_full().expect("/dev/full disappeared"))
+}
+
+/// Broken `stdout` sinks available on this machine: a closed pipe and (Linux) `/dev/full`.
+fn broken_sinks() -> Vec<BrokenSink> {
+    let mut sinks: Vec<BrokenSink> = vec![("closed pipe", closed_pipe)];
+    if dev_full().is_some() {
+        sinks.push(("/dev/full", dev_full_stdout));
+    }
+    sinks
+}
+
+#[test]
+fn e2e_post_apply_stdout_failure_reports_already_modified_host() {
+    for (sink, make_stdout) in broken_sinks() {
+        for fmt in ["text", "json"] {
+            let ctx = format!("{sink} --format {fmt}");
+            let fx = Fx::new();
+            write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+            let (_, report) = fx.check_json();
+            let plan = plan_of(&report);
+            let args = [
+                "apply",
+                "--from",
+                s(&fx.sandbox),
+                "--to",
+                s(&fx.host),
+                "--format",
+                fmt,
+            ];
+            let (code, stderr) = run_with_stdout(&args, make_stdout());
+            assert_eq!(code, 3, "{ctx}: {stderr}");
+            // Exit 3, yet the host *was* modified: the diagnostic says so unambiguously.
+            assert_eq!(read(&fx.host, "src/new.rs"), "pub fn n() {}\n", "{ctx}");
+            assert!(
+                stderr.starts_with(&format!(
+                    "error: phase-2 apply ALREADY MODIFIED the host (plan {plan}, 1 mutation(s)); \
+                     failed to write summary to stdout: "
+                )),
+                "{ctx}: {stderr}"
+            );
+            assert!(
+                stderr
+                    .trim_end()
+                    .ends_with("(stdout may be empty or truncated; do not blindly re-run)"),
+                "{ctx}: {stderr}"
+            );
+            assert_eq!(stderr.lines().count(), 1, "{ctx}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn e2e_baseline_and_dry_run_stdout_failures_are_reported_truthfully() {
+    for (sink, make_stdout) in broken_sinks() {
+        for fmt in ["text", "json"] {
+            let ctx = format!("{sink} --format {fmt}");
+            let fx = Fx::new();
+            let manifest = fx.tmp.path().join("baseline.json");
+            let args = [
+                "baseline",
+                "--to",
+                s(&fx.host),
+                "--out",
+                s(&manifest),
+                "--format",
+                fmt,
+            ];
+            let (code, stderr) = run_with_stdout(&args, make_stdout());
+            assert_eq!(code, 3, "{ctx}: {stderr}");
+            let written: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            assert_eq!(written["complete"], true, "{ctx}");
+            assert!(
+                stderr.starts_with(&format!(
+                    "error: baseline manifest was ALREADY WRITTEN to \"{}\" (sha256 ",
+                    s(&manifest)
+                )),
+                "{ctx}: {stderr}"
+            );
+            // The written manifest is usable for a three-way check.
+            fx.cmd("check", &["--baseline", s(&manifest)])
+                .assert_code(0);
+
+            write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+            let args = [
+                "apply",
+                "--from",
+                s(&fx.sandbox),
+                "--to",
+                s(&fx.host),
+                "--dry-run",
+                "--format",
+                fmt,
+            ];
+            let (code, stderr) = run_with_stdout(&args, make_stdout());
+            assert_eq!(code, 3, "{ctx}: {stderr}");
+            assert!(!fx.host.join("src/new.rs").exists(), "{ctx}");
+            assert!(
+                stderr.starts_with(
+                    "error: dry-run succeeded (no changes written to the host); failed to write \
+                     summary to stdout: "
+                ),
+                "{ctx}: {stderr}"
+            );
+            assert!(!stderr.contains("ALREADY MODIFIED"), "{ctx}: {stderr}");
+        }
+    }
+}
+
+// ---- A02: host-owned policy pins are reusable and revocable ----------------------------------
+
+#[test]
+fn e2e_host_policy_pins_survive_sibling_changes_and_revocation_blocks_apply() {
+    let fx = Fx::quarantine();
+    let (out, report) = fx.check_json();
+    out.assert_code(2);
+    let digests = non_allow_digests(&report);
+    assert!(!digests.is_empty());
+    let pins: String = digests
+        .iter()
+        .map(|d| format!("[[approved_pins]]\nop_digest = \"{d}\"\nreason = \"reviewed task\"\n"))
+        .collect();
+    write(
+        &fx.host,
+        ".patchseal.toml",
+        &format!("schema_version = 1\n{pins}"),
+    );
+    let (out, pinned) = fx.check_json();
+    out.assert_code(2);
+    // `op_digest` does not depend on the policy, so the host pins match the same operations.
+    assert_eq!(non_allow_digests(&pinned), digests);
+    let first_plan = plan_of(&pinned);
+
+    // An unrelated sibling change yields a new plan, yet the host pins still apply it without
+    // any CLI approval.
+    write(&fx.sandbox, "docs/notes.md", "# notes\n");
+    let (_, sibling) = fx.check_json();
+    let second_plan = plan_of(&sibling);
+    assert_ne!(first_plan, second_plan);
+    let ok = fx.cmd("apply", &[]);
+    ok.assert_code(0);
+    assert!(ok.stderr.is_empty(), "stderr: {}", ok.stderr);
+    assert_eq!(
+        read(&fx.host, ".vscode/tasks.json"),
+        "{\"version\":\"2.0.0\"}\n"
+    );
+    assert_eq!(read(&fx.host, "docs/notes.md"), "# notes\n");
+
+    // Revocation: reset the host, remove the pins from `.patchseal.toml`.
+    fs::remove_dir_all(fx.host.join(".vscode")).unwrap();
+    fs::remove_dir_all(fx.host.join("docs")).unwrap();
+    write(&fx.host, ".patchseal.toml", "schema_version = 1\n");
+    let (out, revoked) = fx.check_json();
+    out.assert_code(2);
+    assert_ne!(revoked["policy_sha256"], sibling["policy_sha256"]);
+    assert_ne!(plan_of(&revoked), second_plan);
+    let denied = fx.cmd("apply", &[]);
+    denied.assert_code(2);
+    assert!(
+        denied.stderr.contains("approval required"),
+        "{}",
+        denied.stderr
+    );
+    assert!(!fx.host.join(".vscode").exists());
+    assert!(!fx.host.join("docs").exists());
+    // A stale plan digest from the pinned era no longer matches (the policy is sealed in it).
+    let mut stale = vec!["--expect-plan", second_plan.as_str()];
+    stale.extend_from_slice(&approve_args(&digests));
+    let stale_out = fx.cmd("apply", &stale);
+    stale_out.assert_code(3);
+    assert!(
+        stale_out.stderr.contains("mismatch"),
+        "{}",
+        stale_out.stderr
+    );
+    assert!(!fx.host.join(".vscode").exists());
+    assert!(!fx.host.join("docs").exists());
+}
+
+// ---- A03: manifest parse errors vs. control/structural errors --------------------------------
+
+#[test]
+fn e2e_manifest_parse_error_quarantines_while_control_or_tar_error_fails_exit_3() {
+    // (a) A malformed `package.json` is an approvable quarantine (exit 2), never an error.
+    let fx = Fx::new();
+    let valid_pkg = "{\"name\":\"demo\",\"version\":\"1.0.0\"}\n";
+    let broken_pkg = "{ \"name\": \"demo\", not json\n";
+    for base in [&fx.host, &fx.sandbox] {
+        write(base, "package.json", valid_pkg);
+    }
+    let manifest = fx.baseline();
+    write(&fx.sandbox, "package.json", broken_pkg);
+    let b = ["--baseline", s(&manifest)];
+    let (check, report) = fx.check_json_with(&b);
+    check.assert_code(2);
+    assert_eq!(report["verdict"], "quarantine");
+    assert!(has_rule(&report, "PS-PKG-PARSE"), "{report}");
+    let plan = plan_of(&report);
+    let digest = digest_for(&report, "package.json");
+    assert_eq!(non_allow_digests(&report), std::slice::from_ref(&digest));
+    fx.cmd("check", &b).assert_code(2);
+
+    let unapproved = fx.cmd("apply", &b);
+    unapproved.assert_code(2);
+    assert_eq!(read(&fx.host, "package.json"), valid_pkg);
+    // A group semantic approval never covers a quarantine.
+    fx.cmd(
+        "apply",
+        &[b[0], b[1], "--expect-plan", &plan, "--approve-semantic"],
+    )
+    .assert_code(2);
+    assert_eq!(read(&fx.host, "package.json"), valid_pkg);
+    let ok = fx.cmd(
+        "apply",
+        &[b[0], b[1], "--expect-plan", &plan, "--approve", &digest],
+    );
+    ok.assert_code(0);
+    assert!(ok.stderr.is_empty(), "stderr: {}", ok.stderr);
+    assert_eq!(read(&fx.host, "package.json"), broken_pkg);
+
+    // (b) A malformed tar archive is a non-approvable error (exit 3); nothing is written.
+    let fx = Fx::new();
+    let bad = fx.tmp.path().join("bad.tar");
+    fs::write(&bad, b"this is not a tar archive\n").unwrap();
+    let zeros = "0".repeat(64);
+    for fmt in ["text", "json"] {
+        for cmd in ["check", "apply"] {
+            let mut args = vec![cmd, "--tar", s(&bad), "--to", s(&fx.host), "--format", fmt];
+            if cmd == "apply" {
+                args.extend_from_slice(&["--expect-plan", &zeros, "--approve-semantic"]);
+            }
+            let out = run(&args);
+            out.assert_code(3);
+            assert!(out.stderr.contains("tar"), "{cmd} {fmt}: {}", out.stderr);
+            if fmt == "json" {
+                let json = out.json();
+                assert!(json["error"].is_string(), "{json}");
+                assert!(json.get("plan_sha256").is_none(), "{json}");
+            } else {
+                assert!(out.stdout.is_empty(), "{cmd}: {}", out.stdout);
+            }
+        }
+    }
+    assert_eq!(read(&fx.host, "src/lib.rs"), "pub fn a() {}\n");
+    assert_eq!(fs::read_dir(&fx.host).unwrap().count(), 1);
+
+    // (c) An unknown key in the host `.patchseal.toml` is a control error (exit 3).
+    let fx = Fx::new();
+    write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+    write(
+        &fx.host,
+        ".patchseal.toml",
+        "schema_version = 1\nsurprise = true\n",
+    );
+    for cmd in ["check", "apply"] {
+        let out = fx.cmd(cmd, &[]);
+        out.assert_code(3);
+        assert!(out.stdout.is_empty(), "{cmd}: {}", out.stdout);
+        assert!(out.stderr.contains("surprise"), "{cmd}: {}", out.stderr);
+    }
+    assert!(!fx.host.join("src/new.rs").exists());
+}
+
+// ---- A04 / E2-A: two-way overwrites need a baseline or an explicit, pinned opt-in ------------
+
+/// Exact `stderr` warning after a real two-way overwrite.
+const TWO_WAY_WARNING: &str = "warning: applied in two-way mode without baseline \
+     (--allow-two-way-overwrite): session drift protection was disabled\n";
+
+/// Delta input adapter.
+#[derive(Clone, Copy, Debug)]
+enum Adapter {
+    /// `--from <sandbox-dir>` (`DirectoryDelta`).
+    Dir,
+    /// `--tar <archive>` (`TarArchive`) produced by GNU tar from the sandbox.
+    Tar,
+}
+
+const ADAPTERS: [Adapter; 2] = [Adapter::Dir, Adapter::Tar];
+
+/// A fixture plus the source arguments of one adapter.
+struct Src {
+    /// The underlying host/sandbox fixture.
+    fx: Fx,
+    /// `--from <dir>` or `--tar <archive>`.
+    source: Vec<String>,
+}
+
+impl Src {
+    /// Freezes the current sandbox of `fx` as input for `adapter`.
+    fn new(fx: Fx, adapter: Adapter) -> Self {
+        let source = match adapter {
+            Adapter::Dir => vec!["--from".to_owned(), s(&fx.sandbox).to_owned()],
+            Adapter::Tar => {
+                let archive = fx.tmp.path().join("delta.tar");
+                tar_to_file(&fx.sandbox, &archive);
+                vec!["--tar".to_owned(), s(&archive).to_owned()]
+            }
+        };
+        Self { fx, source }
+    }
+
+    /// Runs `patchseal <cmd> <source> --to <host> <extra...>`.
+    fn run(&self, cmd: &str, extra: &[&str]) -> Out {
+        let mut args = vec![cmd];
+        args.extend(self.source.iter().map(String::as_str));
+        args.extend_from_slice(&["--to", s(&self.fx.host)]);
+        args.extend_from_slice(extra);
+        run(&args)
+    }
+
+    /// `check --format json <extra...>`, parsed.
+    fn check_json(&self, extra: &[&str]) -> (Out, Value) {
+        let mut args = vec!["--format", "json"];
+        args.extend_from_slice(extra);
+        let out = self.run("check", &args);
+        let report = out.json();
+        (out, report)
+    }
+}
+
+/// Existing-file mutation exercised by the matrix.
+#[derive(Clone, Copy, Debug)]
+enum Mutation {
+    /// `WriteFile` replacing `src/lib.rs` (expects `MustMatchFile`).
+    Overwrite,
+    /// `SetMode` on `run.sh` (`0755` -> `0644`, an `Allow` mode change).
+    ModeChange,
+}
+
+/// Fixture with an `Allow` mutation of an existing host file.
+fn existing_mutation_fixture(mutation: Mutation) -> Fx {
+    let fx = Fx::new();
+    for base in [&fx.host, &fx.sandbox] {
+        write(base, "run.sh", "#!/bin/sh\necho hi\n");
+        set_mode(base, "run.sh", 0o755);
+    }
+    match mutation {
+        Mutation::Overwrite => write(&fx.sandbox, "src/lib.rs", "pub fn b() {}\n"),
+        Mutation::ModeChange => set_mode(&fx.sandbox, "run.sh", 0o644),
+    }
+    fx
+}
+
+/// Whether the host still holds its original content and modes.
+fn host_untouched(fx: &Fx) -> bool {
+    read(&fx.host, "src/lib.rs") == "pub fn a() {}\n" && mode_of(&fx.host, "run.sh") == 0o755
+}
+
+/// Concatenates argument slices.
+fn args_of<'a>(parts: &[&[&'a str]]) -> Vec<&'a str> {
+    parts.concat()
+}
+
+#[test]
+fn e2e_two_way_existing_file_mutation_matrix() {
+    for adapter in ADAPTERS {
+        for mutation in [Mutation::Overwrite, Mutation::ModeChange] {
+            for via_file in [false, true] {
+                let ctx = format!("{adapter:?} {mutation:?} via_file={via_file}");
+                let src = Src::new(existing_mutation_fixture(mutation), adapter);
+                let (check, report) = src.check_json(&[]);
+                check.assert_code(0);
+                assert_eq!(report["verdict"], "allow", "{ctx}");
+                assert_eq!(report["sync_mode"]["mode"], "two_way_no_baseline", "{ctx}");
+                let (target, kind) = match mutation {
+                    Mutation::Overwrite => ("src/lib.rs", "upsert_file"),
+                    Mutation::ModeChange => ("run.sh", "mode_change"),
+                };
+                let op = report["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|op| op["rel_path"] == target)
+                    .unwrap_or_else(|| panic!("{ctx}: no op for {target}: {report}"));
+                assert_eq!(op["op_kind"], kind, "{ctx}");
+                let plan = plan_of(&report);
+                // The text report points to --baseline / the opt-in, not "No approval required".
+                let text = src.run("check", &[]);
+                text.assert_code(0);
+                assert!(
+                    text.stdout.contains(&format!(
+                        "patchseal apply ... --expect-plan {plan} --allow-two-way-overwrite"
+                    )),
+                    "{ctx}: {}",
+                    text.stdout
+                );
+                assert!(!text.stdout.contains("No approval required."), "{ctx}");
+
+                let pin_file = write_approve_file(
+                    &src.fx,
+                    "pin.json",
+                    json!({ "schema_version": 1, "expect_plan_sha256": plan })
+                        .to_string()
+                        .as_bytes(),
+                );
+                let pin: Vec<&str> = if via_file {
+                    vec!["--approve-file", s(&pin_file)]
+                } else {
+                    vec!["--expect-plan", plan.as_str()]
+                };
+                for dry in [&[][..], &["--dry-run"][..]] {
+                    // Without opt-in (with or without a plan pin): BaselineRequired.
+                    for pinned in [&[][..], &pin[..]] {
+                        let out = src.run("apply", &args_of(&[pinned, dry]));
+                        out.assert_code(3);
+                        assert!(
+                            out.stderr.contains("baseline manifest required"),
+                            "{ctx} {dry:?}: {}",
+                            out.stderr
+                        );
+                        assert!(host_untouched(&src.fx), "{ctx} {dry:?}");
+                    }
+                    // Opt-in without any plan digest: PlanDigestRequired.
+                    let out = src.run("apply", &args_of(&[&["--allow-two-way-overwrite"], dry]));
+                    out.assert_code(3);
+                    assert!(
+                        out.stderr.contains("require --expect-plan"),
+                        "{ctx} {dry:?}: {}",
+                        out.stderr
+                    );
+                    assert!(host_untouched(&src.fx), "{ctx} {dry:?}");
+                }
+
+                // Opt-in + plan digest, dry run: success, no warning, host untouched.
+                let opt_in: &[&str] = &["--allow-two-way-overwrite", "--format", "json"];
+                let dry = src.run("apply", &args_of(&[opt_in, &pin, &["--dry-run"]]));
+                dry.assert_code(0);
+                assert!(dry.stderr.is_empty(), "{ctx}: {}", dry.stderr);
+                let summary = dry.json();
+                assert_eq!(summary["schema_version"], 1, "{ctx}");
+                assert_eq!(summary["dry_run"], true, "{ctx}");
+                assert!(host_untouched(&src.fx), "{ctx}");
+
+                // Opt-in + plan digest, real apply: success plus the stderr warning.
+                let real = src.run("apply", &args_of(&[opt_in, &pin]));
+                real.assert_code(0);
+                assert_eq!(real.stderr, TWO_WAY_WARNING, "{ctx}");
+                let summary = real.json();
+                assert_eq!(summary["schema_version"], 1, "{ctx}");
+                assert_eq!(summary["dry_run"], false, "{ctx}");
+                assert_eq!(summary["plan_sha256"], plan.as_str(), "{ctx}");
+                match mutation {
+                    Mutation::Overwrite => {
+                        assert_eq!(summary["files_written"], 1, "{ctx}");
+                        assert_eq!(read(&src.fx.host, "src/lib.rs"), "pub fn b() {}\n");
+                    }
+                    Mutation::ModeChange => {
+                        assert_eq!(summary["modes_changed"], 1, "{ctx}");
+                        assert_eq!(mode_of(&src.fx.host, "run.sh"), 0o644);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fixture whose sandbox modifies an existing, hard-quarantined `.vscode/tasks.json`.
+fn quarantined_overwrite_fixture() -> Fx {
+    let fx = Fx::new();
+    for base in [&fx.host, &fx.sandbox] {
+        write(base, ".vscode/tasks.json", "{\"version\":\"2.0.0\"}\n");
+    }
+    write(
+        &fx.sandbox,
+        ".vscode/tasks.json",
+        "{\"version\":\"2.0.0\",\"tasks\":[]}\n",
+    );
+    fx
+}
+
+#[test]
+fn e2e_two_way_review_verdicts_precede_baseline_requirement() {
+    for adapter in ADAPTERS {
+        // SemanticReview: existing `run.sh` gains the exec bit (SetMode on an existing file).
+        let sem = Src::new(Fx::semantic(), adapter);
+        let (check, report) = sem.check_json(&[]);
+        check.assert_code(1);
+        let plan = plan_of(&report);
+        let opt_in = ["--allow-two-way-overwrite", "--expect-plan", plan.as_str()];
+        // Missing semantic approval wins over BaselineRequired (exit 1, not 3).
+        sem.run("apply", &[]).assert_code(1);
+        sem.run("apply", &opt_in).assert_code(1);
+        assert_eq!(mode_of(&sem.fx.host, "run.sh"), 0o644, "{adapter:?}");
+        // Approved but no baseline / opt-in: BaselineRequired.
+        let no_opt_in = sem.run("apply", &["--expect-plan", &plan, "--approve-semantic"]);
+        no_opt_in.assert_code(3);
+        assert!(no_opt_in.stderr.contains("baseline manifest required"));
+        assert_eq!(mode_of(&sem.fx.host, "run.sh"), 0o644, "{adapter:?}");
+        let ok = sem.run("apply", &args_of(&[&opt_in, &["--approve-semantic"]]));
+        ok.assert_code(0);
+        assert_eq!(ok.stderr, TWO_WAY_WARNING, "{adapter:?}");
+        assert_eq!(mode_of(&sem.fx.host, "run.sh"), 0o755, "{adapter:?}");
+
+        // Quarantine: overwrite of an existing `.vscode/tasks.json`.
+        let q = Src::new(quarantined_overwrite_fixture(), adapter);
+        let (check, report) = q.check_json(&[]);
+        check.assert_code(2);
+        let plan = plan_of(&report);
+        let digests = non_allow_digests(&report);
+        let pins = approve_args(&digests);
+        let opt_in = ["--allow-two-way-overwrite", "--expect-plan", plan.as_str()];
+        q.run("apply", &[]).assert_code(2);
+        q.run("apply", &opt_in).assert_code(2);
+        let original = "{\"version\":\"2.0.0\"}\n";
+        assert_eq!(read(&q.fx.host, ".vscode/tasks.json"), original);
+        let no_opt_in = q.run("apply", &args_of(&[&["--expect-plan", &plan], &pins]));
+        no_opt_in.assert_code(3);
+        assert!(no_opt_in.stderr.contains("baseline manifest required"));
+        assert_eq!(read(&q.fx.host, ".vscode/tasks.json"), original);
+        let ok = q.run("apply", &args_of(&[&opt_in, &pins]));
+        ok.assert_code(0);
+        assert_eq!(ok.stderr, TWO_WAY_WARNING, "{adapter:?}");
+        assert_eq!(
+            read(&q.fx.host, ".vscode/tasks.json"),
+            "{\"version\":\"2.0.0\",\"tasks\":[]}\n"
+        );
+    }
+}
+
+#[test]
+fn e2e_two_way_host_policy_pins_still_need_overwrite_opt_in() {
+    for adapter in ADAPTERS {
+        let src = Src::new(quarantined_overwrite_fixture(), adapter);
+        let (_, report) = src.check_json(&[]);
+        let pins: String = non_allow_digests(&report)
+            .iter()
+            .map(|d| format!("[[approved_pins]]\nop_digest = \"{d}\"\nreason = \"ok\"\n"))
+            .collect();
+        // The host policy lives outside the (already frozen) delta input.
+        write(
+            &src.fx.host,
+            ".patchseal.toml",
+            &format!("schema_version = 1\n{pins}"),
+        );
+        let (check, report) = src.check_json(&[]);
+        check.assert_code(2);
+        let plan = plan_of(&report);
+        let original = "{\"version\":\"2.0.0\"}\n";
+        // Host pins satisfy the quarantine, but the overwrite still needs the opt-in.
+        let refused = src.run("apply", &[]);
+        refused.assert_code(3);
+        assert!(refused.stderr.contains("baseline manifest required"));
+        assert_eq!(read(&src.fx.host, ".vscode/tasks.json"), original);
+        let ok = src.run(
+            "apply",
+            &["--allow-two-way-overwrite", "--expect-plan", &plan],
+        );
+        ok.assert_code(0);
+        assert_eq!(ok.stderr, TWO_WAY_WARNING, "{adapter:?}");
+        assert_eq!(
+            read(&src.fx.host, ".vscode/tasks.json"),
+            "{\"version\":\"2.0.0\",\"tasks\":[]}\n"
+        );
+    }
+}
+
+#[test]
+fn e2e_two_way_pure_creation_needs_no_opt_in_and_deletes_always_need_baseline() {
+    for adapter in ADAPTERS {
+        // Pure creation: no opt-in, no warning.
+        let fx = Fx::new();
+        write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+        let src = Src::new(fx, adapter);
+        let text = src.run("check", &[]);
+        text.assert_code(0);
+        assert!(text.stdout.contains("No approval required."), "{adapter:?}");
+        assert!(!text.stdout.contains("--allow-two-way-overwrite"));
+        for dry in [&["--dry-run"][..], &[][..]] {
+            let out = src.run("apply", dry);
+            out.assert_code(0);
+            assert!(out.stderr.is_empty(), "{adapter:?} {dry:?}: {}", out.stderr);
+        }
+        assert_eq!(read(&src.fx.host, "src/new.rs"), "pub fn n() {}\n");
+
+        // Deletions (prune) never pass without a baseline, even with the opt-in and a pin.
+        let fx = Fx::new();
+        write(&fx.host, "old.txt", "stale\n");
+        let src = Src::new(fx, adapter);
+        let (_, report) = src.check_json(&[]);
+        let plan = plan_of(&report);
+        for extra in [
+            &["--prune-missing"][..],
+            &[
+                "--prune-missing",
+                "--allow-two-way-overwrite",
+                "--expect-plan",
+                &plan,
+            ][..],
+        ] {
+            let out = src.run("apply", extra);
+            out.assert_code(3);
+            assert!(
+                out.stderr.contains("baseline manifest required"),
+                "{adapter:?} {extra:?}: {}",
+                out.stderr
+            );
+            assert_eq!(read(&src.fx.host, "old.txt"), "stale\n");
+        }
+    }
+}
+
+// ---- H01: unified JSON interface and verdict-consistent exit codes ---------------------------
+
+#[test]
+fn e2e_apply_summary_json_has_schema_version_1() {
+    let fx = Fx::new();
+    write(&fx.sandbox, "src/new.rs", "pub fn n() {}\n");
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let mut args = vec!["--format", "json"];
+        args.extend_from_slice(extra);
+        let out = fx.cmd("apply", &args);
+        out.assert_code(0);
+        assert!(out.stderr.is_empty(), "{}", out.stderr);
+        let summary = out.json();
+        assert!(
+            out.stdout.starts_with("{\n  \"schema_version\": 1,"),
+            "{}",
+            out.stdout
+        );
+        assert_eq!(summary["schema_version"], 1);
+        assert_eq!(summary["dry_run"], !extra.is_empty());
+        assert!(is_hex64(summary["plan_sha256"].as_str().unwrap()));
+        assert_eq!(summary["rollback"]["status"], "not_needed");
+    }
+    assert_eq!(read(&fx.host, "src/new.rs"), "pub fn n() {}\n");
+}
+
+#[test]
+fn e2e_mixed_verdict_plan_exit_codes_match_check() {
+    // One SemanticReview op (exec bit on run.sh) plus hard-quarantined `.vscode` ops.
+    let fx = Fx::semantic();
+    let manifest = fx.baseline();
+    write(
+        &fx.sandbox,
+        ".vscode/tasks.json",
+        "{\"version\":\"2.0.0\"}\n",
+    );
+    let b = ["--baseline", s(&manifest)];
+    let (check, report) = fx.check_json_with(&b);
+    check.assert_code(2);
+    assert_eq!(report["verdict"], "quarantine");
+    let ops = report["operations"].as_array().unwrap();
+    assert!(
+        ops.iter().any(|op| op["verdict"] == "semantic_review"),
+        "{report}"
+    );
+    let quarantined: Vec<String> = ops
+        .iter()
+        .filter(|op| op["verdict"] == "quarantine")
+        .map(|op| op["op_digest"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!quarantined.is_empty(), "{report}");
+    let plan = plan_of(&report);
+    let untouched =
+        |fx: &Fx| !fx.host.join(".vscode").exists() && mode_of(&fx.host, "run.sh") == 0o644;
+
+    // Unapproved apply exits exactly like check (2), regardless of op order.
+    let unapproved = fx.cmd("apply", &b);
+    unapproved.assert_code(2);
+    assert!(untouched(&fx));
+    // Pinning only the quarantined ops leaves the semantic op unapproved: exit 1.
+    let q_pins = approve_args(&quarantined);
+    let only_q = fx.cmd("apply", &args_of(&[&b, &["--expect-plan", &plan], &q_pins]));
+    only_q.assert_code(1);
+    assert!(
+        only_q.stderr.contains("--approve-semantic"),
+        "{}",
+        only_q.stderr
+    );
+    assert!(untouched(&fx));
+    // `--approve-semantic` alone never covers the quarantine: exit 2.
+    fx.cmd(
+        "apply",
+        &args_of(&[&b, &["--expect-plan", &plan, "--approve-semantic"]]),
+    )
+    .assert_code(2);
+    assert!(untouched(&fx));
+    // Both: exit 0.
+    let ok = fx.cmd(
+        "apply",
+        &args_of(&[&b, &["--expect-plan", &plan, "--approve-semantic"], &q_pins]),
+    );
+    ok.assert_code(0);
+    assert!(ok.stderr.is_empty(), "{}", ok.stderr);
+    assert!(fx.host.join(".vscode/tasks.json").is_file());
+    assert_eq!(mode_of(&fx.host, "run.sh"), 0o755);
+}
+
+#[test]
+fn e2e_cli_parse_error_with_json_format_keeps_stdout_empty() {
+    let digest = "ab".repeat(32);
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["check", "--format", "json", "--bogus"],
+        vec![
+            "check",
+            "--from",
+            "a",
+            "--to",
+            "b",
+            "--format",
+            "json",
+            "--expect-plan",
+            &digest,
+        ],
+        vec![
+            "check",
+            "--from",
+            "a",
+            "--to",
+            "b",
+            "--format",
+            "json",
+            "--allow-two-way-overwrite",
+        ],
+        vec![
+            "apply",
+            "--format",
+            "json",
+            "--from",
+            "a",
+            "--to",
+            "b",
+            "--approve",
+            "xyz",
+        ],
+        vec!["apply", "--format", "json", "--to", "b"],
+        vec!["baseline", "--format", "json", "--to", "x"],
+    ];
+    for args in cases {
+        let out = run(&args);
+        out.assert_code(3);
+        assert!(out.stdout.is_empty(), "{args:?}: stdout {}", out.stdout);
+        assert!(
+            out.stderr.starts_with("error: "),
+            "{args:?}: {}",
+            out.stderr
+        );
+    }
 }

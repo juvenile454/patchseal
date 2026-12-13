@@ -1377,11 +1377,34 @@ fn b06_b07_case_fold_nfd_collision_and_path_ignorables() {
     assert_non_approvable(&report);
     assert_has_rule(&report, "PS-VTREE-CASE-COLLISION");
 
-    // Case collision within the delta itself.
+    // Case collision within the delta itself (on case-sensitive filesystems via DirectoryDelta,
+    // and unconditionally via TarArchive and manual ChangeSet so case-insensitive APFS tests it too).
     let pair = WorkspacePair::new();
     pair.write_sandbox_file("README.md", b"# A\n", 0o644);
     pair.write_sandbox_file("readme.md", b"# B\n", 0o644);
-    let report = dir_eval(&pair);
+    if std::fs::read_dir(&pair.sandbox).unwrap().count() == 2 {
+        let report = dir_eval(&pair);
+        assert_non_approvable(&report);
+        assert_has_any_rule(
+            &report,
+            &["PS-VTREE-CASE-COLLISION", "PS-VTREE-DUPLICATE-PATH"],
+        );
+    }
+    let mut tb = TarBuilder::new();
+    tb.add_file("README.md", 0o644, b"# A\n");
+    tb.add_file("readme.md", 0o644, b"# B\n");
+    assert_tar_format(
+        tar_eval(&WorkspacePair::new(), &tb.finish()),
+        "intra-tar case collision",
+    );
+    let report = eval_manual(
+        vec![
+            manual_upsert("README.md", b"# A\n", 0o644),
+            manual_upsert("readme.md", b"# B\n", 0o644),
+        ],
+        &MemoryBaseSnapshot::default(),
+        &Policy::default(),
+    );
     assert_non_approvable(&report);
     assert_has_any_rule(
         &report,
@@ -1888,21 +1911,45 @@ fn overdeep_rel() -> String {
     rel
 }
 
+/// Writes a sandbox file, returning `false` when the host kernel rejects the path length
+/// (`ENAMETOOLONG`, e.g. macOS `PATH_MAX = 1024` for default 1255-byte `overlong_rel`).
+fn try_write_sandbox_file(pair: &WorkspacePair, rel: &str, bytes: &[u8], mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = pair.sandbox.join(rel);
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        if err.kind() == std::io::ErrorKind::InvalidFilename {
+            return false;
+        }
+        panic!("create parent dirs for {rel}: {err}");
+    }
+    match std::fs::write(&path, bytes) {
+        Ok(()) => {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => false,
+        Err(err) => panic!("write {rel}: {err}"),
+    }
+}
+
 #[test]
 fn b10_overlong_and_overdeep_paths_dir_delta() {
     let limits = Limits::default();
 
-    // Over-long path under default limits.
+    // Over-long path under default limits (when the host OS PATH_MAX permits creating it on disk).
     let long_rel = overlong_rel();
     assert_invalid_path(
         RelPath::parse_str(&long_rel, &limits),
         PathRejectReason::ExceedsLimit(LimitKind::PathBytes),
     );
     let pair = WorkspacePair::new();
-    pair.write_sandbox_file(&long_rel, b"x\n", 0o644);
-    let report = dir_eval(&pair);
-    assert_non_approvable(&report);
-    assert_has_rule(&report, "PS-PATH-INVALID");
+    if try_write_sandbox_file(&pair, &long_rel, b"x\n", 0o644) {
+        let report = dir_eval(&pair);
+        assert_non_approvable(&report);
+        assert_has_rule(&report, "PS-PATH-INVALID");
+    }
 
     // Over-long path under a tightened host limit.
     let pair = WorkspacePair::new();
@@ -1963,11 +2010,27 @@ fn b10_overlong_and_overdeep_paths_tar() {
     );
 
     // Real GNU tar output in both producer formats.
+    // A 247-byte path fits within macOS PATH_MAX=1024 while still forcing GNU LongName / PAX path
+    // records (> 100-byte ustar name field), so both producer formats are verified on every Unix OS.
+    let medium_long_rel = format!("{}/{}/x.txt", "a".repeat(120), "b".repeat(120));
+    let medium_tight = Limits {
+        max_path_bytes: 200,
+        ..Limits::default()
+    };
     for format in ["gnu", "posix"] {
         let pair = WorkspacePair::new();
-        pair.write_sandbox_file(&long_rel, b"x\n", 0o644);
+        if try_write_sandbox_file(&pair, &long_rel, b"x\n", 0o644) {
+            let bytes = gnu_tar(&pair.sandbox, format);
+            assert_limit(tar_eval(&pair, &bytes), LimitKind::PathBytes);
+        }
+
+        let pair = WorkspacePair::new();
+        pair.write_sandbox_file(&medium_long_rel, b"x\n", 0o644);
         let bytes = gnu_tar(&pair.sandbox, format);
-        assert_limit(tar_eval(&pair, &bytes), LimitKind::PathBytes);
+        assert_limit(
+            tar_eval_limits(&bytes, medium_tight.clone()),
+            LimitKind::PathBytes,
+        );
 
         let pair = WorkspacePair::new();
         pair.write_sandbox_file(&deep_rel, b"x\n", 0o644);

@@ -1,0 +1,51 @@
+# cargo-deny configuration for patchseal
+# Note: `serde_core` lists `serde_derive` (and transitively `syn`) behind a `cfg(any())`
+# dependency for internal build reasons, so those package names may appear in `Cargo.lock`
+# even though neither crate is present in the active build graph for any target.
+# Verify active graph cleanliness with `cargo tree --workspace --all-features -e normal,build`.
+
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { name = "git2" },
+    { name = "gix" },
+    { name = "syn" },
+    { name = "tree-sitter" },
+    { name = "globset" },
+    { name = "serde_yml" },
+    { name = "serde_derive" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

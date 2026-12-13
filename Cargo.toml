@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/patchseal-core",
+    "crates/patchseal-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/juvenile454/patchseal"
+homepage = "https://github.com/juvenile454/patchseal"
+keywords = ["security", "sandbox", "patch", "ai-agent", "supply-chain"]
+categories = ["command-line-utilities", "development-tools", "filesystem"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[workspace.dependencies]
+serde = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+toml = { version = "1.0", default-features = false, features = ["parse", "display", "serde"] }
+proc-macro2 = { version = "1.0", default-features = false }
+unicode-normalization = "0.1.26"
+regex-lite = "0.1"
+sha2 = "0.11"
+rustix = { version = "1.1", default-features = false, features = ["fs"] }
+cap-std = { version = "4.0.3", default-features = false }
+lexopt = "0.3"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

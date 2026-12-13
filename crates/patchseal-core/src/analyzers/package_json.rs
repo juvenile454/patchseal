@@ -4475,7 +4475,7 @@ mod tests {
         );
     }
 
-    // ----- F2 / C2: lockfile package substitution & same-version integrity tampering -----
+    // ----- lockfile package substitution & same-version integrity tampering -----
 
     fn finding<'a>(out: &'a AnalyzerOutput, rule: &str) -> &'a Finding {
         out.findings
@@ -4694,7 +4694,7 @@ mod tests {
         assert_eq!(url_path("https://h.example"), "");
     }
 
-    // ----- F2 / C3 + M2: lifecycle target extraction -----
+    // ----- lifecycle target extraction -----
 
     fn scripts_manifest(pairs: &[(&str, &str)]) -> String {
         let body: Vec<String> = pairs

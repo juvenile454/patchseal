@@ -78,6 +78,8 @@ pub fn verify_platform_capabilities() -> Result<(), ApplyError> {
 
 #[cfg(unix)]
 mod unix_impl {
+    use std::cell::RefCell;
+    use std::hash::{BuildHasher as _, Hasher as _};
     use std::io::Write as _;
     use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
     use std::path::{Path, PathBuf};
@@ -114,12 +116,19 @@ mod unix_impl {
 
     /// Private `0700` transaction/backup directory created as a same-filesystem sibling of the
     /// workspace root.
+    ///
+    /// Only the exact entries created through [`write_txn_file`] (and not yet moved out by
+    /// [`restore_from_txn`]) are tracked and removed on cleanup; the directory itself is removed
+    /// non-recursively and only while its parent entry still names the verified `(dev, ino)`.
     #[derive(Debug)]
     pub(crate) struct TxnDir {
         path: PathBuf,
         name: String,
         parent: OwnedFd,
         dir: OwnedFd,
+        dev: u64,
+        ino: u64,
+        created_files: RefCell<Vec<String>>,
     }
 
     impl TxnDir {
@@ -131,6 +140,19 @@ mod unix_impl {
         fn as_fd(&self) -> BorrowedFd<'_> {
             self.dir.as_fd()
         }
+
+        /// Records an entry created inside the transaction directory.
+        fn track(&self, name: &str) {
+            let mut files = self.created_files.borrow_mut();
+            if !files.iter().any(|n| n == name) {
+                files.push(name.to_owned());
+            }
+        }
+
+        /// Forgets an entry that was moved out of the transaction directory.
+        fn forget(&self, name: &str) {
+            self.created_files.borrow_mut().retain(|n| n != name);
+        }
     }
 
     /// Minimal subset of `struct stat` used for confinement checks.
@@ -139,6 +161,8 @@ mod unix_impl {
         mode: u32,
         dev: u64,
         ino: u64,
+        nlink: u64,
+        uid: u32,
     }
 
     /// Converts a platform `struct stat` (field widths differ across Unix targets).
@@ -149,6 +173,8 @@ mod unix_impl {
             mode: (st.st_mode as u32) & 0o7777,
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
+            uid: st.st_uid as u32,
         }
     }
 
@@ -359,14 +385,45 @@ mod unix_impl {
             ) {
                 Ok(fd) => finish_dir(fd, root, rel_path),
                 // `O_DIRECTORY` reports `ENOTDIR` for both symlink and plain non-directory
-                // components: classify precisely with a no-follow component walk.
-                Err(err) if err == Errno::NOTDIR => open_dir_componentwise(root, &parent, rel_path),
+                // components: classify the failure for diagnostics only. The weaker portable
+                // walk is never used to *open* a parent on Linux.
+                Err(err) if err == Errno::NOTDIR => Err(classify_notdir(root, &parent, rel_path)),
+                Err(err) if err == Errno::NOSYS => Err(ApplyError::UnsupportedPlatformPrimitive(
+                    "Linux openat2 unavailable (ENOSYS) during confined parent resolution"
+                        .to_owned(),
+                )),
                 Err(err) => Err(map_resolve_err(err, &parent, rel_path)),
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             open_dir_componentwise(root, &parent, rel_path)
+        }
+    }
+
+    /// Diagnostic-only classification of an `openat2` `ENOTDIR` failure.
+    ///
+    /// Never yields a usable directory handle: the result is always either
+    /// [`ApplyError::SymlinkEscape`] or [`ApplyError::BaseDrift`] (a parent that resolves cleanly
+    /// on the second look changed concurrently and is reported as drift).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn classify_notdir(root: &SafeDir, dir: &RelPath, target: &RelPath) -> ApplyError {
+        match open_dir_componentwise(root, dir, target) {
+            Err(err @ (ApplyError::SymlinkEscape { .. } | ApplyError::BaseDrift { .. })) => err,
+            Ok(_) => drift(
+                target,
+                format!(
+                    "parent directory '{}' changed during confined resolution",
+                    display(dir)
+                ),
+            ),
+            Err(_) => drift(
+                target,
+                format!(
+                    "a component of parent directory '{}' is not a directory",
+                    display(dir)
+                ),
+            ),
         }
     }
 
@@ -422,25 +479,71 @@ mod unix_impl {
             Err(_) => return Err(ApplyError::RootIdentityChanged),
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            if let (Some(a), Some(b)) = (mount_id(parent.as_fd()), mount_id(root.as_fd()))
-                && a != b
-            {
-                return Err(ApplyError::CrossDeviceTransactionDir {
-                    detail: "the workspace root is a separate mount from its parent directory"
-                        .to_owned(),
-                });
-            }
-        }
+        verify_same_mount(
+            parent.as_fd(),
+            root.as_fd(),
+            "the workspace root is a separate mount from its parent directory",
+        )?;
         Ok((parent, parent_path.to_path_buf()))
     }
 
-    /// Returns the mount ID of `fd` via `statx(STATX_MNT_ID)` when the kernel reports it.
+    /// Returns the mount ID of `fd` via `statx(STATX_MNT_ID)`.
+    ///
+    /// Fails closed with [`ApplyError::CrossDeviceTransactionDir`] when `statx` fails or the
+    /// kernel does not report `STATX_MNT_ID` in `stx_mask` (no silent `st_dev` fallback).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    fn mount_id(fd: BorrowedFd<'_>, what: &str) -> Result<u64, ApplyError> {
         use rustix::fs::StatxFlags;
-        let stx = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
-        (stx.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stx.stx_mnt_id)
+        let stx =
+            rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map_err(|err| {
+                ApplyError::CrossDeviceTransactionDir {
+                    detail: format!(
+                        "statx(STATX_MNT_ID) on the {what} failed ({err}); same-mount placement of \
+                     the transaction directory cannot be confirmed"
+                    ),
+                }
+            })?;
+        if stx.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+            return Err(ApplyError::CrossDeviceTransactionDir {
+                detail: format!(
+                    "the kernel did not report STATX_MNT_ID for the {what}; same-mount placement \
+                     of the transaction directory cannot be confirmed"
+                ),
+            });
+        }
+        Ok(stx.stx_mnt_id)
+    }
+
+    /// Positively verifies that `candidate` and `root` share the same mount ID (fail-closed).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn verify_same_mount(
+        candidate: BorrowedFd<'_>,
+        root: BorrowedFd<'_>,
+        mismatch: &str,
+    ) -> Result<(), ApplyError> {
+        let candidate_id = mount_id(candidate, "transaction placement directory")?;
+        let root_id = mount_id(root, "workspace root")?;
+        if candidate_id == root_id {
+            Ok(())
+        } else {
+            Err(ApplyError::CrossDeviceTransactionDir {
+                detail: mismatch.to_owned(),
+            })
+        }
+    }
+
+    /// Returns an unpredictable 16-hex-digit suffix (OS-seeded `RandomState` hashing the PID,
+    /// wall-clock nanoseconds, and a process-wide counter).
+    fn random_suffix(pid: u32) -> String {
+        let counter = TXN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(pid);
+        hasher.write_u128(nanos);
+        hasher.write_u64(counter);
+        format!("{:016x}", hasher.finish())
     }
 
     /// Verifies (without creating anything) that a same-filesystem sibling transaction
@@ -462,8 +565,7 @@ mod unix_impl {
         let pid = std::process::id();
         let mut chosen: Option<String> = None;
         for _ in 0..MAX_TXN_NAME_ATTEMPTS {
-            let n = TXN_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let name = format!("{TXN_DIR_PREFIX}{pid}-{n}");
+            let name = format!("{TXN_DIR_PREFIX}{pid}-{}", random_suffix(pid));
             match rustix::fs::mkdirat(&parent, name.as_str(), perm_mode(0o700)) {
                 Ok(()) => {
                     chosen = Some(name);
@@ -488,64 +590,133 @@ mod unix_impl {
         let dir = match rustix::fs::openat(&parent, name.as_str(), dir_oflags(), Mode::empty()) {
             Ok(fd) => fd,
             Err(err) => {
+                // Non-recursive: only ever removes an *empty* directory.
                 let _ = rustix::fs::unlinkat(&parent, name.as_str(), AtFlags::REMOVEDIR);
                 return Err(io_err("open transaction directory", err));
             }
         };
-        let txn = TxnDir {
+        let (dev, ino) = match verify_new_txn(&parent, &name, &dir, root) {
+            Ok(identity) => identity,
+            Err(err) => {
+                // Never enumerate or unlink contents of an unverified directory: drop the
+                // descriptor and leave the entry in place for inspection.
+                drop(dir);
+                return Err(err);
+            }
+        };
+        Ok(TxnDir {
             path: parent_path.join(&name),
             name,
             parent,
             dir,
-        };
-        if let Err(err) = verify_new_txn(&txn, root) {
-            let _ = remove_txn_dir(&txn);
-            return Err(err);
-        }
-        Ok(txn)
+            dev,
+            ino,
+            created_files: RefCell::new(Vec::new()),
+        })
     }
 
-    /// Enforces exact `0700` permissions (independent of umask) and same-device placement.
-    fn verify_new_txn(txn: &TxnDir, root: &SafeDir) -> Result<(), ApplyError> {
-        let st = fstat_lite(txn.as_fd(), "fstat transaction directory")?;
+    /// Verifies a freshly created transaction directory before any content is written to it:
+    /// a directory on the root device (and, on Linux, the root's mount), owned by the effective
+    /// user, exactly `0700` (independent of umask), still named by `parent/name`, and empty.
+    ///
+    /// Returns the verified `(st_dev, st_ino)` identity.
+    fn verify_new_txn(
+        parent: &OwnedFd,
+        name: &str,
+        dir: &OwnedFd,
+        root: &SafeDir,
+    ) -> Result<(u64, u64), ApplyError> {
+        let st = fstat_lite(dir, "fstat transaction directory")?;
         if st.kind != FileType::Directory || st.dev != root.dev() {
             return Err(ApplyError::CrossDeviceTransactionDir {
                 detail: "transaction directory is not on the workspace root filesystem".to_owned(),
             });
         }
-        rustix::fs::fchmod(txn.as_fd(), perm_mode(0o700))
+        // `rustix::process` is provided through the `cap-std` dependency of the `apply` feature.
+        if st.uid != rustix::process::geteuid().as_raw() {
+            return Err(io_err(
+                "transaction directory is not owned by the effective user",
+                Errno::PERM,
+            ));
+        }
+        rustix::fs::fchmod(dir, perm_mode(0o700))
             .map_err(|err| io_err("restrict transaction directory to 0700", err))?;
-        let st = fstat_lite(txn.as_fd(), "fstat transaction directory")?;
+        let st = fstat_lite(dir, "fstat transaction directory")?;
         if st.mode & 0o777 != 0o700 {
             return Err(io_err(
                 "transaction directory permissions are not exactly 0700",
                 Errno::PERM,
             ));
         }
-        Ok(())
+        // A fresh empty directory has `st_nlink == 2` (`1` on filesystems such as btrfs that do
+        // not count subdirectory links); emptiness is additionally proven by enumeration.
+        if st.nlink > 2 || !dir_is_empty(dir)? {
+            return Err(io_err(
+                "freshly created transaction directory is not empty",
+                Errno::NOTEMPTY,
+            ));
+        }
+        let named = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|err| io_err("lstat transaction directory entry", err))?;
+        let named = stat_lite(&named);
+        if named.kind != FileType::Directory || named.dev != st.dev || named.ino != st.ino {
+            return Err(io_err(
+                "transaction directory entry was replaced during creation",
+                Errno::EXIST,
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        verify_same_mount(
+            dir.as_fd(),
+            root.as_fd(),
+            "transaction directory is not on the workspace root mount",
+        )?;
+        Ok((st.dev, st.ino))
     }
 
-    /// Removes every entry of the transaction directory and then the directory itself.
-    pub(crate) fn remove_txn_dir(txn: &TxnDir) -> Result<(), String> {
-        let stream = rustix::fs::Dir::read_from(txn.as_fd())
-            .map_err(|err| format!("open transaction directory listing: {err}"))?;
-        let mut names = Vec::new();
+    /// Returns `true` if the directory behind `dir` contains only `.` and `..`.
+    fn dir_is_empty(dir: &OwnedFd) -> Result<bool, ApplyError> {
+        let stream = rustix::fs::Dir::read_from(dir)
+            .map_err(|err| io_err("list transaction directory", err))?;
         for item in stream {
-            let entry = item.map_err(|err| format!("read transaction directory: {err}"))?;
-            let name = entry.file_name().to_owned();
-            if name.as_bytes() != b"." && name.as_bytes() != b".." {
-                names.push(name);
+            let entry = item.map_err(|err| io_err("read transaction directory", err))?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    /// Removes exactly the tracked entries created by this process inside the transaction
+    /// directory, then removes the directory itself non-recursively (`unlinkat(AT_REMOVEDIR)`),
+    /// but only while the parent entry still names the verified `(st_dev, st_ino)`.
+    ///
+    /// Untracked foreign entries are never removed; their presence makes the final `rmdir`
+    /// fail so the directory is preserved for manual inspection.
+    pub(crate) fn remove_txn_dir(txn: &TxnDir) -> Result<(), String> {
+        let names: Vec<String> = txn.created_files.borrow().clone();
         for name in &names {
-            rustix::fs::unlinkat(txn.as_fd(), name.as_c_str(), AtFlags::empty()).map_err(
-                |err| {
-                    format!(
+            match rustix::fs::unlinkat(txn.as_fd(), name.as_str(), AtFlags::empty()) {
+                Ok(()) => txn.forget(name),
+                Err(err) if err == Errno::NOENT => txn.forget(name),
+                Err(err) => {
+                    return Err(format!(
                         "remove transaction entry '{}': {err}",
                         escape_raw_bytes(name.as_bytes())
-                    )
-                },
-            )?;
+                    ));
+                }
+            }
+        }
+        let named = rustix::fs::statat(&txn.parent, txn.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|err| format!("lstat transaction directory entry: {err}"))?;
+        let named = stat_lite(&named);
+        if named.kind != FileType::Directory || named.dev != txn.dev || named.ino != txn.ino {
+            return Err(
+                "transaction directory entry no longer names the verified directory; refusing \
+                 to remove it"
+                    .to_owned(),
+            );
         }
         rustix::fs::unlinkat(&txn.parent, txn.name.as_str(), AtFlags::REMOVEDIR)
             .map_err(|err| format!("remove transaction directory: {err}"))
@@ -553,6 +724,8 @@ mod unix_impl {
 
     /// Creates `name` inside the transaction directory (`O_CREAT | O_EXCL | O_NOFOLLOW`), writes
     /// `bytes`, sets the exact permission bits with `fchmod` (bypassing umask), and syncs it.
+    ///
+    /// The entry is tracked for cleanup as soon as it has been created.
     pub(crate) fn write_txn_file(
         txn: &TxnDir,
         name: &str,
@@ -566,6 +739,7 @@ mod unix_impl {
             perm_mode(0o600),
         )
         .map_err(|err| io_err(format!("create transaction file '{name}'"), err))?;
+        txn.track(name);
         let mut file = std::fs::File::from(fd);
         file.write_all(bytes)
             .map_err(|err| ApplyError::io(format!("write transaction file '{name}'"), err))?;
@@ -668,7 +842,8 @@ mod unix_impl {
     /// Moves `txn_name` from the transaction directory onto `parent/leaf`.
     ///
     /// `noreplace == true` uses `RENAME_NOREPLACE` (`EEXIST` -> [`ApplyError::TargetExists`]);
-    /// otherwise the target is atomically replaced.
+    /// otherwise the target is atomically replaced. On success the entry is no longer tracked
+    /// for transaction-directory cleanup.
     pub(crate) fn restore_from_txn(
         txn: &TxnDir,
         txn_name: &str,
@@ -684,7 +859,9 @@ mod unix_impl {
             leaf,
             noreplace,
             rel_path,
-        )
+        )?;
+        txn.forget(txn_name);
+        Ok(())
     }
 
     /// Renames `from_parent/from_leaf` onto `to_parent/to_leaf` (optionally `NOREPLACE`).
@@ -807,7 +984,12 @@ mod unix_impl {
     }
 
     /// Sets exact permission bits on the regular file `parent/leaf`, opened with
-    /// `O_NOFOLLOW | O_NONBLOCK` and verified as a regular file on the parent's device.
+    /// `O_NOFOLLOW | O_NONBLOCK` and verified as a singly-linked regular file on the parent's
+    /// device.
+    ///
+    /// An in-place `fchmod` would also change every other hard link of the inode (possibly
+    /// outside the workspace root), so `st_nlink > 1` on the opened descriptor fails closed with
+    /// [`ApplyError::BaseDrift`].
     pub(crate) fn set_file_mode_confined(
         parent: &ConfinedDir,
         leaf: &str,
@@ -835,6 +1017,12 @@ mod unix_impl {
         }
         if st.dev != parent.dev {
             return Err(symlink_escape(rel_path));
+        }
+        if st.nlink != 1 {
+            return Err(drift(
+                rel_path,
+                "refusing in-place mode change on multiply-linked host file (nlink > 1)",
+            ));
         }
         rustix::fs::fchmod(&fd, perm_mode(mode))
             .map_err(|err| io_err(format!("set mode of '{}'", display(rel_path)), err))
@@ -1116,5 +1304,90 @@ mod tests {
         let err = unlink_file_confined(&parent, "ln2", &rel("ln2")).unwrap_err();
         assert!(matches!(err, ApplyError::BaseDrift { .. }), "{err:?}");
         remove_txn_dir(&txn).unwrap();
+    }
+
+    #[test]
+    fn set_mode_refuses_multiply_linked_file_and_keeps_outside_link_untouched() {
+        let (_td, host, sd) = setup();
+        let outside = host.parent().unwrap().join("outside").join("alias.txt");
+        std::fs::set_permissions(
+            host.join("file.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::hard_link(host.join("file.txt"), &outside).unwrap();
+        let target = rel("file.txt");
+        let parent = open_parent_dir_confined(&sd, &target).unwrap();
+        let err = set_file_mode_confined(&parent, "file.txt", 0o755, &target).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::BaseDrift { ref detail, .. } if detail.contains("nlink")),
+            "{err:?}"
+        );
+        assert_eq!(mode_of(&outside), 0o644);
+        assert_eq!(mode_of(&host.join("file.txt")), 0o644);
+
+        // Once the extra link is gone the mode change succeeds.
+        std::fs::remove_file(&outside).unwrap();
+        set_file_mode_confined(&parent, "file.txt", 0o755, &target).unwrap();
+        assert_eq!(mode_of(&host.join("file.txt")), 0o755);
+    }
+
+    #[test]
+    fn txn_dir_names_are_randomized_and_cleanup_spares_foreign_entries() {
+        let (_td, host, sd) = setup();
+        let a = create_txn_dir_same_fs(&sd, &host).unwrap();
+        let b = create_txn_dir_same_fs(&sd, &host).unwrap();
+        let name_a = a.path().file_name().unwrap().to_string_lossy().into_owned();
+        let name_b = b.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert_ne!(name_a, name_b);
+        let suffix = name_a
+            .strip_prefix(&format!("{TXN_DIR_PREFIX}{}-", std::process::id()))
+            .unwrap();
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix.bytes().all(|c| c.is_ascii_hexdigit()));
+        remove_txn_dir(&b).unwrap();
+
+        // Only tracked entries are removed; a foreign entry preserves the directory.
+        write_txn_file(&a, "b0", b"backup", 0o644).unwrap();
+        std::fs::write(a.path().join("foreign"), b"not ours").unwrap();
+        let err = remove_txn_dir(&a).unwrap_err();
+        assert!(err.contains("remove transaction directory"), "{err}");
+        assert!(!a.path().join("b0").exists());
+        assert_eq!(
+            std::fs::read(a.path().join("foreign")).unwrap(),
+            b"not ours"
+        );
+        std::fs::remove_file(a.path().join("foreign")).unwrap();
+        remove_txn_dir(&a).unwrap();
+        assert!(!a.path().exists());
+    }
+
+    #[test]
+    fn txn_cleanup_refuses_replaced_directory_entry() {
+        let (_td, host, sd) = setup();
+        let txn = create_txn_dir_same_fs(&sd, &host).unwrap();
+        let moved = host.parent().unwrap().join("moved-txn");
+        std::fs::rename(txn.path(), &moved).unwrap();
+        std::fs::create_dir(txn.path()).unwrap();
+        let err = remove_txn_dir(&txn).unwrap_err();
+        assert!(err.contains("no longer names"), "{err}");
+        assert!(txn.path().is_dir() && moved.is_dir());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn linux_enotdir_classification_never_opens_a_parent() {
+        let (_td, _host, sd) = setup();
+        for (target, symlink_expected) in [("file.txt/x", false), ("link/x", true)] {
+            let err = open_parent_dir_confined(&sd, &rel(target)).unwrap_err();
+            if symlink_expected {
+                assert!(matches!(err, ApplyError::SymlinkEscape { .. }), "{err:?}");
+            } else {
+                assert!(matches!(err, ApplyError::BaseDrift { .. }), "{err:?}");
+            }
+        }
+        // A parent that resolves cleanly on the diagnostic walk is still reported as drift.
+        let err = unix_impl::classify_notdir(&sd, &rel("dir/sub"), &rel("dir/sub/x"));
+        assert!(matches!(err, ApplyError::BaseDrift { .. }), "{err:?}");
     }
 }

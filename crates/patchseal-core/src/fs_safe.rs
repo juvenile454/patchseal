@@ -4,8 +4,8 @@
 //! Every lookup is performed relative to an already-open directory file descriptor:
 //!
 //! - On Linux/Android, multi-component lookups use `openat2(RESOLVE_BENEATH |
-//!   RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)`. If the kernel lacks
-//!   `openat2` (`ENOSYS`), traversal falls back to the portable component-wise strategy.
+//!   RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)` and fail closed with
+//!   [`GateError::UnsupportedPlatformPrimitive`] if the kernel lacks `openat2` (`ENOSYS`).
 //! - On other Unix platforms, traversal opens one component at a time with
 //!   `O_DIRECTORY | O_NOFOLLOW` and verifies that every step stays on the root device.
 //! - Leaf metadata is always obtained with `fstatat(AT_SYMLINK_NOFOLLOW)` before any `open`, so
@@ -36,12 +36,144 @@ pub struct SafeDir {
 /// Guard holding an exclusive cooperative advisory lock (`flock(LOCK_EX | LOCK_NB)`) on a target
 /// workspace root directory until dropped.
 ///
-/// The lock lives on a dedicated open file description; dropping the guard closes that
-/// descriptor and releases the lock immediately.
+/// The lock lives on a dedicated open file description; dropping the guard explicitly unlocks
+/// via `flock(LOCK_UN)` before closing the descriptor so the lock releases immediately even if
+/// a sibling thread briefly forks a subprocess before `O_CLOEXEC` runs.
 #[derive(Debug)]
 pub struct FileLockGuard {
     #[cfg(unix)]
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+/// Opens a single trusted host file path without following a final symlink and without blocking
+/// on FIFOs or opening controlling terminals (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`).
+///
+/// Performs a pre-`lstat` regular-file check and a post-open `fstat` regular-file + `(dev, ino)`
+/// verification so a swapped FIFO/symlink can never block or escape.
+pub fn open_regular_file_nofollow(path: &Path) -> Result<std::fs::File, GateError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let shown = path.display();
+        let pre = rustix::fs::statat(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|err| GateError::io(format!("lstat '{shown}'"), std::io::Error::from(err)))?;
+        let pre_info = sys::stat_info(&pre);
+        match pre_info.kind {
+            BaseEntryKind::File => {}
+            BaseEntryKind::Symlink => {
+                return Err(GateError::SymlinkTraversal(format!(
+                    "path '{shown}' is a symlink"
+                )));
+            }
+            BaseEntryKind::Dir => {
+                return Err(GateError::io(
+                    format!("open '{shown}'"),
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is a directory"),
+                ));
+            }
+            BaseEntryKind::Special(kind) => {
+                return Err(special_node_error(&shown.to_string(), kind));
+            }
+        }
+
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::NOCTTY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP || err == rustix::io::Errno::MLINK {
+                GateError::SymlinkTraversal(format!("path '{shown}' is a symlink"))
+            } else {
+                GateError::io(format!("open '{shown}'"), std::io::Error::from(err))
+            }
+        })?;
+        let file = std::fs::File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| GateError::io(format!("fstat '{shown}'"), e))?;
+        if !meta.file_type().is_file() {
+            return Err(GateError::SourceUnstable(format!(
+                "path '{shown}' is not a regular file after open"
+            )));
+        }
+        if meta.dev() != pre.st_dev as u64 || meta.ino() != pre.st_ino as u64 {
+            return Err(GateError::SourceUnstable(format!(
+                "path '{shown}' changed between lstat and open"
+            )));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(unsupported("non-blocking regular file open"))
+    }
+}
+
+/// Reads a trusted host regular file safely without following a final symlink or blocking on
+/// FIFOs, enforcing `max_bytes` before allocation and verifying `(dev, ino, len, mtime)` across
+/// the read.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, GateError> {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let shown = path.display();
+        let file = open_regular_file_nofollow(path)?;
+        let pre = file
+            .metadata()
+            .map_err(|e| GateError::io(format!("fstat '{shown}'"), e))?;
+        let len = pre.len();
+        Limits::check(LimitKind::ManifestBytes, len, max_bytes)?;
+        let cap = usize::try_from(len).map_err(|_| GateError::LimitExceeded {
+            kind: LimitKind::ManifestBytes,
+            limit: max_bytes,
+            observed: len,
+        })?;
+        let pre_id = (pre.dev(), pre.ino(), len, pre.mtime(), pre.mtime_nsec());
+        let mut bytes = Vec::with_capacity(cap);
+        (&file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| GateError::io(format!("reading '{shown}'"), e))?;
+        Limits::check(LimitKind::ManifestBytes, bytes.len() as u64, max_bytes)?;
+        let post = file
+            .metadata()
+            .map_err(|e| GateError::io(format!("post-fstat '{shown}'"), e))?;
+        let post_id = (
+            post.dev(),
+            post.ino(),
+            post.len(),
+            post.mtime(),
+            post.mtime_nsec(),
+        );
+        if post_id != pre_id || bytes.len() as u64 != len {
+            return Err(GateError::SourceUnstable(format!(
+                "file '{shown}' changed while reading"
+            )));
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, max_bytes);
+        Err(unsupported("bounded regular file read"))
+    }
 }
 
 /// Builds the fail-closed error returned when a special filesystem node (FIFO, socket, device)
@@ -167,22 +299,24 @@ impl SafeDir {
         {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                if let Some(result) =
-                    sys::openat2_confined(self.as_fd(), rel_path.as_str(), sys::dir_oflags())
-                {
-                    return match result {
-                        Ok(fd) => Self::from_subdir_fd(fd, self.dev, rel_path).map(Some),
-                        // `O_DIRECTORY` makes a symlink component report `ENOTDIR` instead of
-                        // `ELOOP`; re-resolve component-wise to classify the failing component
-                        // precisely (symlink -> error, plain non-directory -> absent).
-                        Err(err) if err == rustix::io::Errno::NOTDIR => {
-                            self.open_subdir_componentwise(rel_path)
-                        }
-                        Err(err) => sys::map_lookup_err(err, rel_path, "open subdirectory"),
-                    };
+                match sys::openat2_confined(self.as_fd(), rel_path.as_str(), sys::dir_oflags()) {
+                    Some(Ok(fd)) => Self::from_subdir_fd(fd, self.dev, rel_path).map(Some),
+                    // `O_DIRECTORY` makes a symlink component report `ENOTDIR` instead of `ELOOP`:
+                    // inspect components read-only to classify symlink vs plain non-directory,
+                    // NEVER returning a weaker opened directory handle on this diagnostic path.
+                    Some(Err(err)) if err == rustix::io::Errno::NOTDIR => {
+                        self.classify_notdir_linux(rel_path)
+                    }
+                    Some(Err(err)) => sys::map_lookup_err(err, rel_path, "open subdirectory"),
+                    None => Err(GateError::UnsupportedPlatformPrimitive(
+                        "Linux openat2 syscall unavailable (ENOSYS)".to_owned(),
+                    )),
                 }
             }
-            self.open_subdir_componentwise(rel_path)
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                self.open_subdir_componentwise(rel_path)
+            }
         }
         #[cfg(not(unix))]
         {
@@ -384,7 +518,7 @@ impl SafeDir {
             }
             match rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => Ok(FileLockGuard {
-                    _file: std::fs::File::from(fd),
+                    file: std::fs::File::from(fd),
                 }),
                 Err(err)
                     if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN =>
@@ -445,8 +579,57 @@ impl SafeDir {
         })
     }
 
+    /// Diagnostic-only classifier for Linux `openat2(O_DIRECTORY)` returning `ENOTDIR`.
+    /// Never returns `Ok(Some(_))` — distinguishes a symlink component (`SymlinkTraversal`)
+    /// from a plain non-directory (`Ok(None)`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn classify_notdir_linux(&self, rel_path: &RelPath) -> Result<Option<Self>, GateError> {
+        let mut current: Option<Self> = None;
+        for comp in rel_path.components() {
+            let parent_fd = current.as_ref().map_or_else(|| self.as_fd(), Self::as_fd);
+            match rustix::fs::statat(parent_fd, comp, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    let info = sys::stat_info(&st);
+                    if info.kind == BaseEntryKind::Symlink {
+                        return Err(GateError::SymlinkTraversal(format!(
+                            "symlink component '{comp}' in '{rel_path}'"
+                        )));
+                    }
+                    if info.kind != BaseEntryKind::Dir {
+                        return Ok(None);
+                    }
+                }
+                Err(err) if err == rustix::io::Errno::NOENT || err == rustix::io::Errno::NOTDIR => {
+                    return Ok(None);
+                }
+                Err(err) => return sys::map_lookup_err(err, rel_path, "classify notdir"),
+            }
+            match sys::openat2_confined(parent_fd, comp, sys::dir_oflags()) {
+                Some(Ok(fd)) => {
+                    current = Some(Self::from_subdir_fd(fd, self.dev, rel_path)?);
+                }
+                Some(Err(err))
+                    if err == rustix::io::Errno::NOENT || err == rustix::io::Errno::NOTDIR =>
+                {
+                    return Ok(None);
+                }
+                Some(Err(err)) => {
+                    return sys::map_lookup_err(err, rel_path, "classify notdir step");
+                }
+                None => {
+                    return Err(GateError::UnsupportedPlatformPrimitive(
+                        "Linux openat2 syscall unavailable (ENOSYS)".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Portable component-wise traversal using `openat(O_DIRECTORY | O_NOFOLLOW)` and verifying
-    /// `st_dev` at every step.
+    /// `st_dev` at every step (used on non-Linux Unix; compiled under `#[cfg(test)]` so it is
+    /// also exercised on Linux).
+    #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     fn open_subdir_componentwise(&self, rel_path: &RelPath) -> Result<Option<Self>, GateError> {
         let mut current: Option<Self> = None;
         for comp in rel_path.components() {
@@ -762,11 +945,15 @@ mod sys {
     ) -> rustix::io::Result<OwnedFd> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            if let Some(result) = openat2_confined(parent, leaf, file_oflags()) {
-                return result;
+            match openat2_confined(parent, leaf, file_oflags()) {
+                Some(result) => result,
+                None => Err(Errno::NOSYS),
             }
         }
-        rustix::fs::openat(parent, leaf, file_oflags(), Mode::empty())
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            rustix::fs::openat(parent, leaf, file_oflags(), Mode::empty())
+        }
     }
 }
 

@@ -5,17 +5,24 @@
 //!
 //! 1. Acquire the cooperative root lock (held for the whole call) and verify root identity.
 //! 2. Verify the sealed plan: `plan_sha256` pinning, the strict approval matrix over **every**
-//!    sealed operation summary, the `TwoWayNoBaseline` delete prohibition, and that no action
-//!    carries a [`BaseExpectation::Unchecked`] or an unsupported expectation kind.
+//!    sealed operation summary, the `TwoWayNoBaseline` prohibition of destructive actions
+//!    (deletions and renames), the sealed `TransferScope` for every physical action, and that no
+//!    action carries a [`BaseExpectation::Unchecked`] or an unsupported expectation kind. Then
+//!    re-verify the sealed evaluation context against the live host (evaluation root identity,
+//!    consulted host manifests, checked-absent manifests) using the sealed policy `Limits`.
 //! 3. Create the private same-filesystem transaction directory (or, for `--dry-run`, only prove
 //!    that it could be placed) and invoke `on_transaction_dir_setup()`.
 //! 4. Phase 1: verify every `BaseExpectation` against the live host on first touch of a path and
 //!    against a sequential virtual overlay for later actions on the same path; check host
-//!    case-fold collisions and symlinked parents; re-verify root identity.
+//!    case-fold collisions and symlinked parents; refuse in-place mode changes on multiply-linked
+//!    files; re-verify root identity.
 //! 5. Phase 2: per action, re-verify against the live host, back up replaced/deleted content into
-//!    the transaction directory, mutate through FD-confined primitives, and record an undo entry.
-//!    Any failure triggers best-effort reverse-order rollback; the transaction directory is
-//!    preserved whenever rollback could not restore every target.
+//!    the transaction directory, re-verify existing targets once more after the backup, mutate
+//!    through FD-confined primitives, and record an undo entry. Creations rely on the kernel's
+//!    atomic `RENAME_NOREPLACE` / `mkdirat(EEXIST)` as the final check. Any failure triggers
+//!    best-effort reverse-order rollback that never overwrites content or modes changed
+//!    concurrently; the transaction directory is preserved whenever rollback could not restore
+//!    every target.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +60,8 @@ pub enum ApplyHookFault {
 ///    - Phase-2 re-verification
 ///    - Backup existing target (if replacing/deleting)
 ///    - `after_backup_before_mutate(i, action)` (always called, including creations)
+///    - Post-backup re-verification of existing targets (overwrite, delete, mode change, rename
+///      source/replaced destination); creations rely on atomic `RENAME_NOREPLACE`/`EEXIST`
 ///    - Execute mutation
 /// 5. On failure, for each reverted action `j`: `before_rollback_action(j)` -> restore
 ///
@@ -132,7 +141,12 @@ pub fn apply_with_hooks(
     // Step 2: sealed plan digest, approval matrix, and static plan constraints.
     verify_approvals(plan, approvals)?;
     verify_plan_static(plan)?;
-    let budget = Budget::new();
+    let budget = Budget::from_limits(plan.limits());
+
+    // Step 2b: live revalidation of the sealed evaluation context under the root lock
+    // (evaluation root identity, consulted host manifests, checked-absent and directory-shaped
+    // manifest candidates, active host policy).
+    revalidate_live_context(root, plan, &budget)?;
 
     // Step 3: same-filesystem transaction directory.
     let txn = if dry_run {
@@ -193,19 +207,20 @@ pub fn apply_with_hooks(
 // Shared helpers
 // ----------------------------------------------------------------------------------------------
 
-/// Host read/list budgets used during apply verification (the sealed plan does not carry the
-/// evaluating policy's limits, so the conservative defaults apply; larger files fail closed).
+/// Host read/list budgets used during apply verification, taken from the sealed policy
+/// [`Limits`] of the evaluation (so verification and rollback honour the same bounds).
 struct Budget {
     max_file_bytes: u64,
     max_scan_entries: usize,
+    max_manifest_bytes: u64,
 }
 
 impl Budget {
-    fn new() -> Self {
-        let limits = Limits::default();
+    fn from_limits(limits: &Limits) -> Self {
         Self {
             max_file_bytes: limits.max_file_bytes,
             max_scan_entries: limits.max_scan_entries,
+            max_manifest_bytes: u64::try_from(limits.max_manifest_bytes).unwrap_or(u64::MAX),
         }
     }
 }
@@ -409,12 +424,15 @@ fn verify_approvals(plan: &ApplyPlan, approvals: &ApprovalSet) -> Result<(), App
 /// Enforces plan constraints that do not depend on host state.
 fn verify_plan_static(plan: &ApplyPlan) -> Result<(), ApplyError> {
     if plan.sync_mode() == SyncMode::TwoWayNoBaseline
-        && plan.actions().iter().any(|a| a.kind.is_delete())
+        && plan.actions().iter().any(|a| a.kind.is_destructive())
     {
         return Err(ApplyError::Gate(GateError::BaselineRequired(
-            "deletions require a complete BaselineManifest (three-way sync)".to_owned(),
+            "destructive operations (deletions and renames) require a complete \
+             BaselineManifest (three-way sync)"
+                .to_owned(),
         )));
     }
+    verify_scope(plan)?;
     for action in plan.actions() {
         let checks: Vec<(&RelPath, &BaseExpectation, &[ExpKind])> = match &action.kind {
             PlannedActionKind::DeleteFile { rel_path, expected } => {
@@ -486,6 +504,191 @@ enum ExpKind {
     File,
     Symlink,
     Dir,
+}
+
+/// Rejects any physical action touching a path outside the sealed [`TransferScope`].
+///
+/// [`TransferScope`]: crate::types::TransferScope
+fn verify_scope(plan: &ApplyPlan) -> Result<(), ApplyError> {
+    let scope = plan.scope();
+    for action in plan.actions() {
+        let paths: Vec<(&RelPath, bool)> = match &action.kind {
+            PlannedActionKind::DeleteFile { rel_path, .. }
+            | PlannedActionKind::DeleteSymlink { rel_path, .. }
+            | PlannedActionKind::WriteFile { rel_path, .. }
+            | PlannedActionKind::SetMode { rel_path, .. } => vec![(rel_path, false)],
+            PlannedActionKind::DeleteDir { rel_path, .. }
+            | PlannedActionKind::CreateDir { rel_path, .. } => vec![(rel_path, true)],
+            PlannedActionKind::Rename { from, to, .. } => vec![(from, false), (to, false)],
+        };
+        for (rel, is_dir) in paths {
+            if scope.is_path_excluded(rel, is_dir) {
+                return Err(ApplyError::Gate(GateError::ScopeMismatch {
+                    expected: encode_hex(&scope.scope_digest()),
+                    actual: format!(
+                        "{} action on '{}' lies outside the sealed TransferScope",
+                        action_label(&action.kind),
+                        display(rel)
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------
+// Step 2b: live revalidation of the sealed evaluation context
+// ----------------------------------------------------------------------------------------------
+
+/// Re-verifies, under the cooperative root lock and before any mutation (also on `--dry-run`),
+/// that the host still matches the context the plan was evaluated against:
+///
+/// - the evaluation root `(st_dev, st_ino)` equals the pinned apply root;
+/// - every consulted [`HostRefManifest`] still has its sealed digest (or, for an unreadable
+///   manifest, is still present and still unreadable);
+/// - every checked-absent manifest candidate is still absent;
+/// - every directory-shaped manifest candidate is still a directory;
+/// - the active host policy is unchanged: an external `--policy` file and an in-workspace
+///   policy file still hash to the sealed `policy_file_sha256`, and no in-workspace policy file
+///   appeared after a default-policy evaluation.
+///
+/// Manifests are re-read with the same budget the evaluation snapshot used
+/// (`min(max_file_bytes, max_manifest_bytes)`), so a manifest sealed as unreadable because of
+/// its size is never misreported as drift.
+///
+/// [`HostRefManifest`]: crate::types::HostRefManifest
+fn revalidate_live_context(
+    root: &ApplyRoot,
+    plan: &ApplyPlan,
+    budget: &Budget,
+) -> Result<(), ApplyError> {
+    let sd = root.safe_dir();
+    if let Some((eval_dev, eval_ino)) = plan.root_identity()
+        && (sd.dev() != eval_dev || sd.ino() != eval_ino)
+    {
+        return Err(ApplyError::RootIdentityChanged);
+    }
+    let manifest_limit = budget.max_file_bytes.min(budget.max_manifest_bytes);
+    for manifest in plan.host_ref_manifests() {
+        let rel = &manifest.rel_path;
+        let changed = || drift(rel, "host manifest changed since evaluation");
+        let live = sd.read_file_verified(rel, manifest_limit);
+        if manifest.parse_ok || manifest.sha256 != [0u8; 32] {
+            match live {
+                Ok(Some(file)) if file.sha256 == manifest.sha256 => {}
+                _ => return Err(changed()),
+            }
+        } else {
+            // Recorded as present but unreadable: it must still be present and unreadable.
+            if live.is_ok() {
+                return Err(changed());
+            }
+            match sd.lstat_rel(rel) {
+                Ok(Some(meta)) if meta.kind != BaseEntryKind::Dir => {}
+                Ok(_) => return Err(changed()),
+                // Still not inspectable (e.g. a symlinked ancestor): unchanged conservative state.
+                Err(_) => {}
+            }
+        }
+    }
+    for absent in plan.checked_absent_manifests() {
+        match sd.lstat_rel(absent) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(GateError::SymlinkTraversal(_)) => {
+                return Err(drift(absent, "new host manifest appeared since evaluation"));
+            }
+            Err(err) => return Err(map_gate(err, absent)),
+        }
+    }
+    for dir_path in plan.checked_dir_manifests() {
+        match sd.lstat_rel(dir_path) {
+            Ok(Some(meta)) if meta.kind == BaseEntryKind::Dir => {}
+            Ok(Some(meta)) => {
+                return Err(drift(
+                    dir_path,
+                    format!(
+                        "directory-shaped host manifest candidate became {} since evaluation",
+                        kind_label(meta.kind)
+                    ),
+                ));
+            }
+            Ok(None) => {
+                return Err(drift(
+                    dir_path,
+                    "directory-shaped host manifest candidate disappeared since evaluation",
+                ));
+            }
+            Err(_) => {
+                return Err(drift(
+                    dir_path,
+                    "directory-shaped host manifest candidate is no longer inspectable",
+                ));
+            }
+        }
+    }
+    revalidate_live_policy(root, plan, budget)
+}
+
+/// Byte budget for re-reading a policy file: never below the default manifest budget, so a
+/// policy whose own `[limits]` shrink `max_manifest_bytes` still re-reads its own file.
+fn policy_read_limit(budget: &Budget) -> u64 {
+    let default_limit = u64::try_from(Limits::default().max_manifest_bytes).unwrap_or(u64::MAX);
+    budget.max_manifest_bytes.max(default_limit)
+}
+
+/// Display path reported when the external policy file drifted.
+fn policy_drift_rel_path(plan: &ApplyPlan) -> String {
+    plan.active_policy_rel_path().map_or_else(
+        || {
+            RelPath::parse_str(".patchseal.toml", plan.limits())
+                .map_or_else(|_| ".patchseal.toml".to_owned(), |rel| display(&rel))
+        },
+        display,
+    )
+}
+
+/// Re-verifies, under the root lock, that the host policy the plan was evaluated with is still
+/// the active one (see [`revalidate_live_context`]).
+fn revalidate_live_policy(
+    root: &ApplyRoot,
+    plan: &ApplyPlan,
+    budget: &Budget,
+) -> Result<(), ApplyError> {
+    let max = policy_read_limit(budget);
+    if let Some(ext_path) = plan.external_policy_path() {
+        let unchanged = crate::fs_safe::read_regular_file_bounded(ext_path, max)
+            .is_ok_and(|bytes| plan.policy_file_sha256() == Some(sha256_bytes(&bytes)));
+        if !unchanged {
+            return Err(ApplyError::BaseDrift {
+                rel_path: policy_drift_rel_path(plan),
+                detail: "external policy file changed or disappeared since plan evaluation"
+                    .to_owned(),
+            });
+        }
+        return Ok(());
+    }
+    let Some(policy_rel) = plan.active_policy_rel_path() else {
+        return Ok(());
+    };
+    let sd = root.safe_dir();
+    if let Some(expected_sha) = plan.policy_file_sha256() {
+        match sd.read_file_verified(policy_rel, max) {
+            Ok(Some(file)) if file.sha256 == expected_sha => Ok(()),
+            _ => Err(drift(
+                policy_rel,
+                "active host policy changed or disappeared since plan evaluation",
+            )),
+        }
+    } else {
+        match sd.lstat_rel(policy_rel) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) | Err(_) => Err(drift(
+                policy_rel,
+                "host policy file appeared after default-policy evaluation",
+            )),
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -571,6 +774,19 @@ fn check_expectation_live(
                 format!("expected regular file, found {}", found(other)),
             )),
         },
+    }
+}
+
+/// Refuses in-place mode changes on host files with additional hard links: `fchmod` acts on the
+/// inode, so every other link (possibly outside the workspace root) would change too.
+fn require_single_link(rel: &RelPath, meta: Option<&BaseMeta>) -> Result<(), ApplyError> {
+    match meta {
+        Some(m) if m.kind == BaseEntryKind::File && m.nlink == 1 => Ok(()),
+        Some(m) if m.kind == BaseEntryKind::File => Err(drift(
+            rel,
+            "refusing in-place mode change on multiply-linked host file (nlink > 1)",
+        )),
+        _ => Err(drift(rel, "expected a regular file for the mode change")),
     }
 }
 
@@ -799,7 +1015,14 @@ impl Phase1<'_> {
                 ..
             } => {
                 self.check_parent(rel_path)?;
-                self.check_expectation(rel_path, expected)?;
+                match self.sim.get(rel_path.fold_key()) {
+                    Some(entry) => check_sim(&entry.node, rel_path, expected)?,
+                    None => {
+                        let observed =
+                            check_expectation_live(self.root, rel_path, expected, self.budget)?;
+                        require_single_link(rel_path, observed.meta.as_ref())?;
+                    }
+                }
                 let BaseExpectation::MustMatchFile { sha256, .. } = expected else {
                     return Err(drift(rel_path, "mode change requires a file expectation"));
                 };
@@ -887,15 +1110,24 @@ fn phase1(root: &ApplyRoot, plan: &ApplyPlan, budget: &Budget) -> Result<(), App
 // ----------------------------------------------------------------------------------------------
 
 /// Exact undo instruction for a completed Phase-2 mutation.
+///
+/// Every "only if unchanged" guard compares both the content digest and the exact permission
+/// bits this apply produced, so a concurrent content- or mode-only edit is never overwritten.
 #[derive(Debug)]
 enum Undo {
-    /// Remove a newly created file (only if it still has the written content).
-    RemoveCreatedFile { rel: RelPath, sha256: [u8; 32] },
-    /// Move the backup of an overwritten file back (only if the written content is unchanged).
+    /// Remove a newly created file (only if it still has the written content and mode).
+    RemoveCreatedFile {
+        rel: RelPath,
+        sha256: [u8; 32],
+        mode: u32,
+    },
+    /// Move the backup of an overwritten file back (only if the written content and mode are
+    /// unchanged).
     RestoreOverwrittenFile {
         rel: RelPath,
         backup: String,
         written_sha256: [u8; 32],
+        written_mode: u32,
     },
     /// Move the backup of a deleted file back (`NOREPLACE`).
     RestoreDeletedFile { rel: RelPath, backup: String },
@@ -905,10 +1137,11 @@ enum Undo {
     RestoreDeletedDir { rel: RelPath, mode: u32 },
     /// Remove a newly created (still empty) directory.
     RemoveCreatedDir { rel: RelPath },
-    /// Restore the previous permission bits (only if content is unchanged).
+    /// Restore the previous permission bits (only if content and the new mode are unchanged).
     RestoreMode {
         rel: RelPath,
         old_mode: u32,
+        new_mode: u32,
         sha256: [u8; 32],
     },
     /// Move a renamed file back and restore any replaced destination from backup.
@@ -916,6 +1149,7 @@ enum Undo {
         from: RelPath,
         to: RelPath,
         sha256: [u8; 32],
+        mode: u32,
         to_backup: Option<String>,
     },
 }
@@ -962,6 +1196,18 @@ impl Phase2<'_> {
         check_expectation_live(self.root, rel, expected, self.budget)
     }
 
+    /// Fast final post-backup re-verification of an *existing* target immediately before the
+    /// mutating syscall (parent confinement + exact `BaseExpectation`). Catches concurrent edits
+    /// made while the backup was written, before they could be overwritten or deleted.
+    fn reverify_single_action_live(
+        &self,
+        rel: &RelPath,
+        expected: &BaseExpectation,
+    ) -> Result<Observed, ApplyError> {
+        check_parent_live(self.root, rel)?;
+        check_expectation_live(self.root, rel, expected, self.budget)
+    }
+
     fn after_backup(&self, idx: usize, action: &PlannedAction) -> Result<(), ApplyError> {
         self.hooks
             .after_backup_before_mutate(idx, action)
@@ -1003,6 +1249,7 @@ impl Phase2<'_> {
                     .ok_or_else(|| drift(rel_path, "expected regular file content"))?;
                 let backup = self.backup_file(idx, &file)?;
                 self.after_backup(idx, action)?;
+                self.reverify_single_action_live(rel_path, expected)?;
                 let parent = self.parent(rel_path)?;
                 platform::unlink_file_confined(&parent, rel_path.file_name(), rel_path)?;
                 push(
@@ -1022,6 +1269,7 @@ impl Phase2<'_> {
                     ));
                 };
                 self.after_backup(idx, action)?;
+                self.reverify_single_action_live(rel_path, expected)?;
                 let parent = self.parent(rel_path)?;
                 platform::unlink_file_confined(&parent, rel_path.file_name(), rel_path)?;
                 push(
@@ -1036,6 +1284,7 @@ impl Phase2<'_> {
                 let observed = self.verify(rel_path, expected)?;
                 let mode = observed.meta.map_or(0o755, |m| m.mode);
                 self.after_backup(idx, action)?;
+                self.reverify_single_action_live(rel_path, expected)?;
                 let parent = self.parent(rel_path)?;
                 platform::rmdir_confined(&parent, rel_path.file_name(), rel_path)?;
                 push(
@@ -1080,18 +1329,23 @@ impl Phase2<'_> {
                 self.after_backup(idx, action)?;
                 let parent = self.parent(rel_path)?;
                 let leaf = rel_path.file_name();
+                let written_mode = normalize_file_mode(*mode);
                 match backup {
                     None => {
+                        // Creation: the kernel's atomic `RENAME_NOREPLACE` is the final check.
                         platform::restore_from_txn(self.txn, &tmp, &parent, leaf, true, rel_path)?;
                         push(
                             completed,
                             Undo::RemoveCreatedFile {
                                 rel: rel_path.clone(),
                                 sha256: *sha256,
+                                mode: written_mode,
                             },
                         );
                     }
                     Some(backup) => {
+                        // Overwrite: re-verify the existing target after the (slow) backup.
+                        self.reverify_single_action_live(rel_path, expected)?;
                         platform::restore_from_txn(self.txn, &tmp, &parent, leaf, false, rel_path)?;
                         push(
                             completed,
@@ -1099,6 +1353,7 @@ impl Phase2<'_> {
                                 rel: rel_path.clone(),
                                 backup,
                                 written_sha256: *sha256,
+                                written_mode,
                             },
                         );
                     }
@@ -1110,16 +1365,20 @@ impl Phase2<'_> {
                 expected,
                 ..
             } => {
-                let file = self
-                    .verify(rel_path, expected)?
+                let observed = self.verify(rel_path, expected)?;
+                require_single_link(rel_path, observed.meta.as_ref())?;
+                let file = observed
                     .file
                     .ok_or_else(|| drift(rel_path, "expected regular file content"))?;
                 self.after_backup(idx, action)?;
+                let post = self.reverify_single_action_live(rel_path, expected)?;
+                require_single_link(rel_path, post.meta.as_ref())?;
                 let parent = self.parent(rel_path)?;
+                let applied_mode = normalize_file_mode(*new_mode);
                 platform::set_file_mode_confined(
                     &parent,
                     rel_path.file_name(),
-                    normalize_file_mode(*new_mode),
+                    applied_mode,
                     rel_path,
                 )?;
                 push(
@@ -1127,6 +1386,7 @@ impl Phase2<'_> {
                     Undo::RestoreMode {
                         rel: rel_path.clone(),
                         old_mode: file.meta.mode,
+                        new_mode: applied_mode,
                         sha256: file.sha256,
                     },
                 );
@@ -1147,6 +1407,10 @@ impl Phase2<'_> {
                     None => None,
                 };
                 self.after_backup(idx, action)?;
+                self.reverify_single_action_live(from, expected_from)?;
+                if to_backup.is_some() {
+                    self.reverify_single_action_live(to, expected_to)?;
+                }
                 let from_parent = self.parent(from)?;
                 let to_parent = self.parent(to)?;
                 platform::rename_confined(
@@ -1163,6 +1427,7 @@ impl Phase2<'_> {
                         from: from.clone(),
                         to: to.clone(),
                         sha256: source.sha256,
+                        mode: source.meta.mode,
                         to_backup,
                     },
                 );
@@ -1171,26 +1436,42 @@ impl Phase2<'_> {
         Ok(())
     }
 
-    /// Verifies that `rel` still holds exactly the content this apply produced or expected.
-    fn expect_current_file(&self, rel: &RelPath, sha256: &[u8; 32]) -> Result<(), ApplyError> {
+    /// Verifies that `rel` still holds exactly the content **and** permission bits this apply
+    /// produced or expected (a concurrent content- or mode-only edit blocks the rollback step).
+    fn expect_current_file(
+        &self,
+        rel: &RelPath,
+        sha256: &[u8; 32],
+        mode: u32,
+    ) -> Result<(), ApplyError> {
         let current = self
             .root
             .safe_dir()
             .read_file_verified(rel, self.budget.max_file_bytes)
             .map_err(|err| map_gate(err, rel))?;
         match current {
-            Some(file) if file.sha256 == *sha256 => Ok(()),
-            _ => Err(drift(
+            Some(file) if file.sha256 != *sha256 => Err(drift(
                 rel,
-                "target changed after this apply touched it; refusing to roll back over it",
+                "target content changed after this apply touched it; refusing to roll back over it",
+            )),
+            // Exact bits (strictly stronger than the normalized `0o644`/`0o755` comparison): this
+            // apply always knows the exact mode it produced via `fchmod`/`rename`.
+            Some(file) if file.meta.mode & 0o7777 != mode & 0o7777 => Err(drift(
+                rel,
+                "target mode changed after this apply touched it; refusing to roll back over it",
+            )),
+            Some(_) => Ok(()),
+            None => Err(drift(
+                rel,
+                "target vanished after this apply touched it; refusing to roll back over it",
             )),
         }
     }
 
     fn undo(&self, undo: &Undo) -> Result<(), ApplyError> {
         match undo {
-            Undo::RemoveCreatedFile { rel, sha256 } => {
-                self.expect_current_file(rel, sha256)?;
+            Undo::RemoveCreatedFile { rel, sha256, mode } => {
+                self.expect_current_file(rel, sha256, *mode)?;
                 let parent = self.parent(rel)?;
                 platform::unlink_file_confined(&parent, rel.file_name(), rel)
             }
@@ -1198,8 +1479,9 @@ impl Phase2<'_> {
                 rel,
                 backup,
                 written_sha256,
+                written_mode,
             } => {
-                self.expect_current_file(rel, written_sha256)?;
+                self.expect_current_file(rel, written_sha256, *written_mode)?;
                 let parent = self.parent(rel)?;
                 platform::restore_from_txn(self.txn, backup, &parent, rel.file_name(), false, rel)
             }
@@ -1223,9 +1505,10 @@ impl Phase2<'_> {
             Undo::RestoreMode {
                 rel,
                 old_mode,
+                new_mode,
                 sha256,
             } => {
-                self.expect_current_file(rel, sha256)?;
+                self.expect_current_file(rel, sha256, *new_mode)?;
                 let parent = self.parent(rel)?;
                 platform::set_file_mode_confined(&parent, rel.file_name(), *old_mode, rel)
             }
@@ -1233,9 +1516,10 @@ impl Phase2<'_> {
                 from,
                 to,
                 sha256,
+                mode,
                 to_backup,
             } => {
-                self.expect_current_file(to, sha256)?;
+                self.expect_current_file(to, sha256, *mode)?;
                 let to_parent = self.parent(to)?;
                 let from_parent = self.parent(from)?;
                 platform::rename_confined(
@@ -1317,7 +1601,9 @@ mod tests {
     use crate::policy::{Policy, PolicyPin};
     use crate::report::{Report, SealedOpSummary, Tier};
     use crate::snapshot::HostFsSnapshot;
-    use crate::types::{ChangeSet, DeltaOp, RawPath, TransferScope};
+    use crate::types::{
+        ChangeSet, DeltaOp, HostManifestKind, HostRefManifest, RawPath, TransferScope,
+    };
 
     // ----- fixtures ---------------------------------------------------------------------------
 
@@ -1479,6 +1765,14 @@ mod tests {
             sync_mode,
             TransferScope::default(),
             [0u8; 32],
+            Limits::default(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
             vec![],
             vec![summary_op(digest, Verdict::Allow, true)],
             vec![PlannedAction {
@@ -1844,6 +2138,14 @@ mod tests {
             three_way(),
             TransferScope::default(),
             [0u8; 32],
+            Limits::default(),
+            None,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
             vec![digest],
             vec![summary_op(digest, Verdict::Error, false)],
             vec![],
@@ -1999,6 +2301,40 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::fs::remove_dir(fx.path("sub")).unwrap();
         symlink(&outside, fx.path("sub")).unwrap();
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        // When the evaluation sealed `sub/Cargo.toml`/`sub/package.json` as checked-absent
+        // manifest candidates, the live context revalidation reports the symlinked ancestor as
+        // `BaseDrift` before Phase 1 reports it as `SymlinkEscape`; both fail closed.
+        assert!(
+            matches!(
+                err,
+                ApplyError::SymlinkEscape { .. } | ApplyError::BaseDrift { .. }
+            ),
+            "{err:?}"
+        );
+        assert!(!outside.join("x.txt").exists());
+        assert!(fx.txn_leftovers().is_empty());
+
+        // Phase 1 itself classifies the symlinked parent precisely.
+        let plan = ApplyPlan::seal(
+            plan.plan_sha256(),
+            plan.verdict(),
+            plan.sync_mode(),
+            plan.scope().clone(),
+            plan.policy_sha256(),
+            plan.limits().clone(),
+            plan.root_identity(),
+            vec![],
+            vec![],
+            plan.checked_dir_manifests().to_vec(),
+            plan.active_policy_rel_path().cloned(),
+            plan.policy_file_sha256(),
+            plan.external_policy_path()
+                .map(std::path::Path::to_path_buf),
+            plan.policy_approved_ops().to_vec(),
+            plan.op_summaries().to_vec(),
+            plan.actions().to_vec(),
+        );
         let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
         assert!(matches!(err, ApplyError::SymlinkEscape { .. }), "{err:?}");
         assert!(!outside.join("x.txt").exists());
@@ -2316,5 +2652,394 @@ mod tests {
             "{rollback:?}"
         );
         assert_eq!(fx.read("a.txt"), b"user edit");
+    }
+
+    // ----- two-phase apply security hardening -------------------------------------------------
+
+    /// Re-seals `plan` with an explicit live-context binding (test-only plan surgery).
+    fn reseal_context(
+        plan: &ApplyPlan,
+        root_identity: Option<(u64, u64)>,
+        host_ref_manifests: Vec<HostRefManifest>,
+        checked_absent_manifests: Vec<RelPath>,
+    ) -> ApplyPlan {
+        ApplyPlan::seal(
+            plan.plan_sha256(),
+            plan.verdict(),
+            plan.sync_mode(),
+            plan.scope().clone(),
+            plan.policy_sha256(),
+            plan.limits().clone(),
+            root_identity,
+            host_ref_manifests,
+            checked_absent_manifests,
+            plan.checked_dir_manifests().to_vec(),
+            plan.active_policy_rel_path().cloned(),
+            plan.policy_file_sha256(),
+            plan.external_policy_path()
+                .map(std::path::Path::to_path_buf),
+            plan.policy_approved_ops().to_vec(),
+            plan.op_summaries().to_vec(),
+            plan.actions().to_vec(),
+        )
+    }
+
+    fn assert_drift_contains(err: &ApplyError, needle: &str) {
+        assert!(
+            matches!(err, ApplyError::BaseDrift { detail, .. } if detail.contains(needle)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a1_c1_set_mode_rejects_multiply_linked_host_file_in_phase1() {
+        let (fx, plan) = semantic_fixture();
+        let outside = fx.base.join("alias.sh");
+        std::fs::hard_link(fx.path("run.sh"), &outside).unwrap();
+        let err = apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap_err();
+        assert_drift_contains(&err, "nlink > 1");
+        let err = apply(&fx.root(), &plan, &approve_all(&plan), true).unwrap_err();
+        assert_drift_contains(&err, "nlink > 1");
+        assert_eq!(mode_of(&outside), 0o644);
+        assert_eq!(fx.mode("run.sh"), 0o644);
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_c1_set_mode_rejects_hardlink_added_during_phase2() {
+        for inject_after_backup in [false, true] {
+            let (fx, plan) = semantic_fixture();
+            let outside = fx.base.join("alias.sh");
+            let (src, dst) = (fx.path("run.sh"), outside.clone());
+            let link: ActionHook = Box::new(move |_, _| {
+                std::fs::hard_link(&src, &dst).unwrap();
+                Ok(())
+            });
+            let hooks = if inject_after_backup {
+                Hooks {
+                    backup: Some(link),
+                    ..Hooks::default()
+                }
+            } else {
+                Hooks {
+                    before: Some(link),
+                    ..Hooks::default()
+                }
+            };
+            let err = apply_with_hooks(&fx.root(), &plan, &approve_all(&plan), false, &hooks)
+                .unwrap_err();
+            let (idx, cause, rollback) = expect_phase2(err);
+            assert_eq!(idx, 0);
+            assert_drift_contains(&cause, "nlink > 1");
+            assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 0 });
+            assert_eq!(
+                mode_of(&outside),
+                0o644,
+                "after_backup={inject_after_backup}"
+            );
+            assert_eq!(fx.mode("run.sh"), 0o644);
+            assert!(fx.txn_leftovers().is_empty());
+        }
+    }
+
+    #[test]
+    fn a1_c4_new_host_manifest_after_evaluation_is_rejected() {
+        let fx = Fx::new();
+        let evaluated = fx.plan(vec![upsert(
+            "src/index.js",
+            b"console.log(1);\n",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        let mut absent = evaluated.checked_absent_manifests().to_vec();
+        if !absent.iter().any(|r| r.as_str() == "package.json") {
+            absent.push(rel("package.json"));
+        }
+        let plan = reseal_context(
+            &evaluated,
+            evaluated.root_identity(),
+            evaluated.host_ref_manifests().to_vec(),
+            absent,
+        );
+        apply(&fx.root(), &plan, &approve_all(&plan), true).unwrap();
+
+        fx.write(
+            "package.json",
+            b"{\"scripts\":{\"postinstall\":\"x\"}}",
+            0o644,
+        );
+        for dry_run in [true, false] {
+            let err = apply(&fx.root(), &plan, &approve_all(&plan), dry_run).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ApplyError::BaseDrift { ref rel_path, ref detail }
+                        if rel_path == "package.json" && detail.contains("appeared")
+                ),
+                "{err:?}"
+            );
+        }
+        assert!(!fx.exists("src"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_c4_changed_or_unreadable_host_ref_manifest_is_rejected() {
+        let fx = Fx::new();
+        let original = b"{\"name\":\"demo\"}";
+        fx.write("package.json", original, 0o644);
+        let evaluated = fx.plan(vec![upsert(
+            "src/index.js",
+            b"console.log(1);\n",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        let readable = HostRefManifest {
+            rel_path: rel("package.json"),
+            sha256: sha256_bytes(original),
+            kind: HostManifestKind::PackageJson,
+            parse_ok: true,
+        };
+        let plan = reseal_context(
+            &evaluated,
+            evaluated.root_identity(),
+            vec![readable],
+            vec![],
+        );
+        apply(&fx.root(), &plan, &approve_all(&plan), true).unwrap();
+        fx.write("package.json", b"{\"name\":\"demo\",\"scripts\":{}}", 0o644);
+        let err = apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap_err();
+        assert_drift_contains(&err, "host manifest changed");
+        std::fs::remove_file(fx.path("package.json")).unwrap();
+        let err = apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap_err();
+        assert_drift_contains(&err, "host manifest changed");
+
+        // Present-but-unreadable manifest (a symlink): must stay present and unreadable.
+        symlink("elsewhere.json", fx.path("package.json")).unwrap();
+        let unreadable = HostRefManifest {
+            rel_path: rel("package.json"),
+            sha256: [0u8; 32],
+            kind: HostManifestKind::PackageJson,
+            parse_ok: false,
+        };
+        let plan = reseal_context(
+            &evaluated,
+            evaluated.root_identity(),
+            vec![unreadable],
+            vec![],
+        );
+        apply(&fx.root(), &plan, &approve_all(&plan), true).unwrap();
+        std::fs::remove_file(fx.path("package.json")).unwrap();
+        fx.write("package.json", original, 0o644);
+        let err = apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap_err();
+        assert_drift_contains(&err, "host manifest changed");
+        assert!(!fx.exists("src"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_c4_plan_evaluated_on_other_root_is_rejected() {
+        let fx_a = Fx::new();
+        let fx_b = Fx::new();
+        let plan = fx_a.plan(vec![upsert(
+            "new.txt",
+            b"n",
+            0o644,
+            BaseExpectation::MustNotExist,
+        )]);
+        assert!(plan.root_identity().is_some());
+        for dry_run in [true, false] {
+            let err = apply(&fx_b.root(), &plan, &approve_all(&plan), dry_run).unwrap_err();
+            assert!(matches!(err, ApplyError::RootIdentityChanged), "{err:?}");
+        }
+        assert!(!fx_b.exists("new.txt"));
+        assert!(fx_b.txn_leftovers().is_empty());
+        apply(&fx_a.root(), &plan, &approve_all(&plan), false).unwrap();
+        assert_eq!(fx_a.read("new.txt"), b"n");
+    }
+
+    #[test]
+    fn a1_c5_post_backup_reverify_catches_concurrent_overwrite_edit() {
+        let fx = Fx::new();
+        fx.write("b.txt", b"v1", 0o644);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"a", 0o644, BaseExpectation::MustNotExist),
+            upsert("b.txt", b"v2", 0o644, fx.file_exp("b.txt")),
+        ]);
+        let target = plan
+            .actions()
+            .iter()
+            .position(|a| a.kind.primary_path().as_str() == "b.txt")
+            .unwrap();
+        let b_path = fx.path("b.txt");
+        let hooks = Hooks {
+            backup: Some(Box::new(move |idx, _| {
+                if idx == target {
+                    std::fs::write(&b_path, b"concurrent edit").unwrap();
+                }
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (idx, cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, target);
+        assert!(matches!(cause, ApplyError::BaseDrift { .. }), "{cause:?}");
+        assert_eq!(
+            rollback,
+            RollbackStatus::Succeeded {
+                restored_count: target
+            }
+        );
+        assert_eq!(fx.read("b.txt"), b"concurrent edit");
+        assert!(!fx.exists("a.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_c5_post_backup_reverify_catches_concurrent_edit_before_delete() {
+        let fx = Fx::new();
+        fx.write("c.txt", b"to delete", 0o644);
+        let plan = fx.plan(vec![delete("c.txt", fx.file_exp("c.txt"))]);
+        let c_path = fx.path("c.txt");
+        let hooks = Hooks {
+            backup: Some(Box::new(move |_, _| {
+                std::fs::write(&c_path, b"concurrent edit").unwrap();
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err =
+            apply_with_hooks(&fx.root(), &plan, &approve_all(&plan), false, &hooks).unwrap_err();
+        let (idx, cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 0);
+        assert!(matches!(cause, ApplyError::BaseDrift { .. }), "{cause:?}");
+        assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 0 });
+        assert_eq!(fx.read("c.txt"), b"concurrent edit");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_m7_rollback_refuses_to_overwrite_mode_only_edit() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"orig", 0o644);
+        let plan = fx.plan(vec![
+            upsert("a.txt", b"new", 0o644, fx.file_exp("a.txt")),
+            upsert("c.txt", b"c", 0o644, BaseExpectation::MustNotExist),
+        ]);
+        let a_path = fx.path("a.txt");
+        let hooks = Hooks {
+            backup: Some(Box::new(move |idx, _| {
+                if idx == 1 {
+                    std::fs::set_permissions(&a_path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                    return Err(ApplyHookFault::InjectIoError("fault".to_owned()));
+                }
+                Ok(())
+            })),
+            ..Hooks::default()
+        };
+        let err = apply_with_hooks(&fx.root(), &plan, &ApprovalSet::default(), false, &hooks)
+            .unwrap_err();
+        let (idx, _cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 1);
+        let RollbackStatus::PartialFailure {
+            restored_count,
+            failed,
+            backup_dir_preserved,
+        } = rollback
+        else {
+            panic!("expected partial rollback failure, got {rollback:?}");
+        };
+        assert_eq!(restored_count, 0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].rel_path, "a.txt");
+        assert!(failed[0].reason.contains("mode changed"), "{failed:?}");
+        assert_eq!(
+            std::fs::read(backup_dir_preserved.join("b0")).unwrap(),
+            b"orig"
+        );
+        assert_eq!(fx.read("a.txt"), b"new");
+        assert_eq!(fx.mode("a.txt"), 0o755);
+        assert!(!fx.exists("c.txt"));
+        assert_eq!(fx.txn_leftovers(), vec![backup_dir_preserved]);
+    }
+
+    #[test]
+    fn a1_m7_sealed_policy_limits_allow_large_files_and_rollback() {
+        let fx = Fx::new();
+        let big_len = usize::try_from(Limits::default().max_file_bytes).unwrap() + 1024;
+        let old = vec![b'a'; big_len];
+        let new = vec![b'b'; big_len];
+        fx.write("big.txt", &old, 0o644);
+        let mut policy = Policy::default();
+        policy.limits.max_file_bytes = 32 * 1024 * 1024;
+        let ops = vec![
+            upsert("big.txt", &new, 0o644, fx.file_exp("big.txt")),
+            upsert("z.txt", b"z", 0o644, BaseExpectation::MustNotExist),
+        ];
+        let plan = plan_of(&fx.evaluate_with(three_way(), ops, &policy));
+        assert_eq!(plan.limits().max_file_bytes, 32 * 1024 * 1024);
+
+        let hooks = Hooks {
+            backup: Some(io_fault_at(1)),
+            ..Hooks::default()
+        };
+        let err =
+            apply_with_hooks(&fx.root(), &plan, &approve_all(&plan), false, &hooks).unwrap_err();
+        let (idx, _cause, rollback) = expect_phase2(err);
+        assert_eq!(idx, 1);
+        assert_eq!(rollback, RollbackStatus::Succeeded { restored_count: 1 });
+        assert!(fx.read("big.txt") == old);
+
+        apply(&fx.root(), &plan, &approve_all(&plan), false).unwrap();
+        assert!(fx.read("big.txt") == new);
+        assert_eq!(fx.read("z.txt"), b"z");
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_m9_two_way_plan_with_rename_requires_baseline() {
+        let fx = Fx::new();
+        fx.write("a.txt", b"a", 0o644);
+        let plan = sealed(
+            SyncMode::TwoWayNoBaseline,
+            PlannedActionKind::Rename {
+                from: rel("a.txt"),
+                to: rel("b.txt"),
+                expected_from: fx.file_exp("a.txt"),
+                expected_to: BaseExpectation::MustNotExist,
+            },
+        );
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), false).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::Gate(GateError::BaselineRequired(_))),
+            "{err:?}"
+        );
+        assert!(fx.exists("a.txt") && !fx.exists("b.txt"));
+        assert!(fx.txn_leftovers().is_empty());
+    }
+
+    #[test]
+    fn a1_m9_out_of_scope_action_is_rejected() {
+        let fx = Fx::new();
+        let plan = sealed(
+            three_way(),
+            PlannedActionKind::WriteFile {
+                rel_path: rel("node_modules/pkg/index.js"),
+                mode: 0o644,
+                content: ContentSource::InMemory(b"x".to_vec()),
+                sha256: sha256_bytes(b"x"),
+                expected: BaseExpectation::MustNotExist,
+            },
+        );
+        let err = apply(&fx.root(), &plan, &ApprovalSet::default(), true).unwrap_err();
+        assert!(
+            matches!(err, ApplyError::Gate(GateError::ScopeMismatch { .. })),
+            "{err:?}"
+        );
+        assert!(!fx.exists("node_modules"));
+        assert!(fx.txn_leftovers().is_empty());
     }
 }

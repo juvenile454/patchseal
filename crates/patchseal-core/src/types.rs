@@ -466,12 +466,39 @@ impl StagedHandle {
             use std::io::Read as _;
             use std::os::unix::fs::MetadataExt as _;
 
+            // Pre-lstat BEFORE open so special nodes (FIFO, socket, device) are never opened.
+            let pre_st = rustix::fs::statat(
+                rustix::fs::CWD,
+                &self.path,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|err| {
+                GateError::io(
+                    format!("lstat staged file '{}'", self.path.display()),
+                    std::io::Error::from(err),
+                )
+            })?;
+            let pre_ft = rustix::fs::FileType::from_raw_mode(pre_st.st_mode);
+            if pre_ft == rustix::fs::FileType::Symlink {
+                return Err(GateError::SymlinkTraversal(format!(
+                    "staged file '{}' is a symlink",
+                    self.path.display()
+                )));
+            }
+            if pre_ft != rustix::fs::FileType::RegularFile {
+                return Err(GateError::SourceUnstable(format!(
+                    "staged path '{}' is not a regular file",
+                    self.path.display()
+                )));
+            }
+
             let fd = rustix::fs::openat(
                 rustix::fs::CWD,
                 &self.path,
                 rustix::fs::OFlags::RDONLY
                     | rustix::fs::OFlags::NOFOLLOW
                     | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::NOCTTY
                     | rustix::fs::OFlags::CLOEXEC,
                 rustix::fs::Mode::empty(),
             )
@@ -506,6 +533,7 @@ impl StagedHandle {
                     self.path.display()
                 )));
             }
+            let pre_mtime = (meta.mtime(), meta.mtime_nsec());
             let actual_len = meta.len();
             Limits::check(LimitKind::FileBytes, actual_len, max_bytes)?;
             if actual_len != self.len {
@@ -524,11 +552,29 @@ impl StagedHandle {
             })?;
             let mut bytes = Vec::with_capacity(cap);
             let limit_plus_one = self.len.saturating_add(1);
-            file.take(limit_plus_one)
+            (&file)
+                .take(limit_plus_one)
                 .read_to_end(&mut bytes)
                 .map_err(|e| {
                     GateError::io(format!("reading staged file '{}'", self.path.display()), e)
                 })?;
+
+            let post_meta = file.metadata().map_err(|e| {
+                GateError::io(
+                    format!("post-fstat staged file '{}'", self.path.display()),
+                    e,
+                )
+            })?;
+            if post_meta.dev() != self.dev
+                || post_meta.ino() != self.ino
+                || post_meta.len() != self.len
+                || (post_meta.mtime(), post_meta.mtime_nsec()) != pre_mtime
+            {
+                return Err(GateError::SourceUnstable(format!(
+                    "staged file '{}' changed while reading",
+                    self.path.display()
+                )));
+            }
 
             if bytes.len() as u64 != self.len {
                 return Err(GateError::SourceUnstable(format!(
@@ -983,6 +1029,13 @@ pub trait BaseSnapshot {
 
     /// Lists direct entries of `dir` sorted by raw name bytes, without following symlinks.
     fn list_dir(&self, dir: &DirTarget) -> Result<Vec<DirEntryMeta>, GateError>;
+
+    /// Returns the pinned `(st_dev, st_ino)` identity of the host root directory when backed
+    /// by a real filesystem snapshot, allowing [`crate::ApplyPlan`] to bind evaluation and
+    /// application to the same root.
+    fn root_identity(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Kind of unchanged host manifest inspected by `HostRefIndex`.

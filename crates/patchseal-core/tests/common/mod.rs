@@ -171,31 +171,38 @@ impl TarBuilder {
         self
     }
 
-    /// Appends a POSIX `ustar\000` regular file entry.
+    /// Appends a POSIX `ustar\x0000` regular file entry.
     pub fn add_file(&mut self, name: &str, mode: u32, data: &[u8]) -> &mut Self {
-        self.push_raw_member(name.as_bytes(), mode, b'0', b"", b"ustar\000", data)
+        self.push_raw_member(name.as_bytes(), mode, b'0', b"", b"ustar\x0000", data)
     }
 
-    /// Appends a POSIX `ustar\000` directory entry.
+    /// Appends a POSIX `ustar\x0000` directory entry.
     pub fn add_dir(&mut self, name: &str, mode: u32) -> &mut Self {
-        self.push_raw_member(name.as_bytes(), mode, b'5', b"", b"ustar\000", b"")
+        self.push_raw_member(name.as_bytes(), mode, b'5', b"", b"ustar\x0000", b"")
     }
 
-    /// Appends a POSIX `ustar\000` symbolic link entry.
+    /// Appends a POSIX `ustar\x0000` symbolic link entry.
     pub fn add_symlink(&mut self, name: &str, target: &str) -> &mut Self {
         self.push_raw_member(
             name.as_bytes(),
             0o777,
             b'2',
             target.as_bytes(),
-            b"ustar\000",
+            b"ustar\x0000",
             b"",
         )
     }
 
     /// Appends a local PAX extended header (`'x'`) with raw record payload.
     pub fn add_pax_raw(&mut self, pax_payload: &[u8]) -> &mut Self {
-        self.push_raw_member(b"PaxHeader/entry", 0o644, b'x', b"", b"ustar\000", pax_payload)
+        self.push_raw_member(
+            b"PaxHeader/entry",
+            0o644,
+            b'x',
+            b"",
+            b"ustar\x0000",
+            pax_payload,
+        )
     }
 
     /// Appends a GNU LongName (`'L'`) header.

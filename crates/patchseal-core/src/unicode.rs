@@ -139,10 +139,11 @@ fn scan_content_with(
     result
 }
 
-/// Escapes control, Bidi, zero-width, and Unicode tag characters visibly as `\u{XXXX}`.
+/// Escapes control, line/paragraph separator, Bidi, zero-width, default-ignorable, format (`Cf`),
+/// and Unicode tag characters visibly as `\u{XXXX}`.
 ///
 /// Backslashes are doubled, so the output is unambiguous and always single-line. Printable ASCII,
-/// letters of any script, and ordinary emoji are left untouched.
+/// letters of any script, and ordinary emoji (without variation selectors) are left untouched.
 #[must_use]
 pub fn escape_for_display(text: &str) -> String {
     use std::fmt::Write as _;
@@ -152,10 +153,12 @@ pub fn escape_for_display(text: &str) -> String {
         if c == '\\' {
             out.push_str("\\\\");
         } else if c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}')
             || unicode_tables::is_bidi_control(c)
             || unicode_tables::is_zero_width_or_invisible(c)
             || unicode_tables::is_unicode_tag(c)
             || unicode_tables::is_format_cf(c)
+            || unicode_tables::is_default_ignorable(c)
         {
             // Writing to a `String` cannot fail.
             let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
@@ -437,9 +440,20 @@ mod tests {
 
     #[test]
     fn escaped_output_is_single_line_and_free_of_flagged_scalars() {
-        let nasty = "a\u{202E}\u{200B}\u{E0001}\r\n\u{1B}\\z";
+        let nasty =
+            "a\u{202E}\u{200B}\u{E0001}\u{E0100}\u{3164}\u{034F}\u{2028}\u{2029}\r\n\u{1B}\\z";
         let out = escape_for_display(nasty);
-        assert!(!out.contains('\n') && !out.contains('\r'));
+        assert!(
+            !out.contains('\n')
+                && !out.contains('\r')
+                && !out.contains('\u{2028}')
+                && !out.contains('\u{2029}')
+        );
+        assert!(out.contains("\\u{E0100}"));
+        assert!(out.contains("\\u{3164}"));
+        assert!(out.contains("\\u{034F}"));
+        assert!(out.contains("\\u{2028}"));
+        assert!(out.contains("\\u{2029}"));
         assert!(scan_content(&out, true).hits.is_empty());
     }
 }

@@ -4,15 +4,16 @@
 mod cli;
 mod format;
 
+use std::io;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match cli::run_with_args(args) {
-        Ok(code) => ExitCode::from(code),
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::from(3)
-        }
-    }
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let code = cli::run_with_args_io(
+        std::env::args_os().skip(1),
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+    );
+    ExitCode::from(code)
 }

@@ -93,6 +93,10 @@ impl BaseSnapshot for HostFsSnapshot {
     fn list_dir(&self, dir: &DirTarget) -> Result<Vec<DirEntryMeta>, GateError> {
         self.root.list_dir_rel(dir, self.limits.max_scan_entries)
     }
+
+    fn root_identity(&self) -> Option<(u64, u64)> {
+        Some((self.root.dev(), self.root.ino()))
+    }
 }
 
 /// Typed entry recorded inside a pre-session [`BaselineManifest`].
@@ -233,18 +237,33 @@ impl BaselineManifest {
         }
 
         root.verify_identity()?;
-        Ok(Self {
+        let manifest = Self {
             schema_version: SCHEMA_VERSION,
             complete: true,
             scope,
             entries,
-        })
+        };
+        // Fail closed during capture if serialized manifest would exceed `limits.max_manifest_bytes`
+        // so `baseline` never produces a manifest that `from_json_bytes` cannot reload.
+        manifest.to_json_bytes_bounded(limits.max_manifest_bytes)?;
+        Ok(manifest)
+    }
+
+    /// Serializes this manifest to deterministic JSON bytes (manual serde, schema v1), enforcing
+    /// `max_bytes` incrementally before completion.
+    pub fn to_json_bytes_bounded(&self, max_bytes: usize) -> Result<Vec<u8>, GateError> {
+        let bytes = self.to_json_bytes_impl(Some(max_bytes))?;
+        Ok(bytes)
     }
 
     /// Serializes this manifest to deterministic JSON bytes (manual serde, schema v1).
     ///
     /// Refuses to serialize a manifest with `schema_version != 1` or `complete != true`.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, GateError> {
+        self.to_json_bytes_impl(None)
+    }
+
+    fn to_json_bytes_impl(&self, max_bytes: Option<usize>) -> Result<Vec<u8>, GateError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(GateError::ManifestParse(format!(
                 "unsupported schema_version {} (expected {SCHEMA_VERSION})",
@@ -257,7 +276,10 @@ impl BaselineManifest {
             ));
         }
         let scope = self.scope.normalized();
-        let mut out = String::with_capacity(256 + self.entries.len() * 128);
+        let initial_cap = 256usize
+            .saturating_add(self.entries.len().saturating_mul(128))
+            .min(max_bytes.unwrap_or(usize::MAX));
+        let mut out = String::with_capacity(initial_cap);
         out.push_str("{\n  \"schema_version\": 1,\n  \"complete\": true,\n  \"scope\": {");
         out.push_str("\"include_gitignored\": ");
         out.push_str(bool_str(scope.include_gitignored));
@@ -292,11 +314,17 @@ impl BaselineManifest {
                     out.push_str("\"}");
                 }
             }
+            if let Some(limit) = max_bytes {
+                Limits::check(LimitKind::ManifestBytes, out.len() as u64, limit as u64)?;
+            }
         }
         if !self.entries.is_empty() {
             out.push_str("\n  ");
         }
         out.push_str("}\n}\n");
+        if let Some(limit) = max_bytes {
+            Limits::check(LimitKind::ManifestBytes, out.len() as u64, limit as u64)?;
+        }
         Ok(out.into_bytes())
     }
 

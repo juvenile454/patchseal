@@ -102,6 +102,9 @@ pub fn from_directory_delta(
         scanned: 0,
         sandbox_kinds: BTreeMap::new(),
         replaced: BTreeSet::new(),
+        host: HostIndex::new(base, limits),
+        baseline_folded: fold_baseline(baseline),
+        aliased: BTreeSet::new(),
     };
     scan.walk()?;
     if let Some(b) = baseline {
@@ -203,6 +206,211 @@ enum HostState {
     Blocked,
 }
 
+/// Exact-spelling state of a path on the host, derived from raw directory listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exact {
+    /// Every component exists on the host with byte-identical spelling; carries the leaf kind.
+    Present(BaseEntryKind),
+    /// No host entry exists at the byte-exact spelling (`ENOENT` / `ENOTDIR` semantics).
+    Absent,
+    /// A host ancestor is a symlink (or cannot be listed without following one).
+    Blocked,
+}
+
+/// Result of resolving a path against raw host directory listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spelling {
+    /// Byte length of the fold-key prefix ending at the shallowest component that
+    /// case/Unicode-folds onto a differently spelled host entry, if any.
+    alias: Option<usize>,
+    /// Byte-exact host state.
+    exact: Exact,
+}
+
+/// Cached raw listing of one host directory, indexed by exact and folded name.
+struct HostListing {
+    /// Raw entry name -> entry kind.
+    exact: BTreeMap<Vec<u8>, BaseEntryKind>,
+    /// Folded entry name -> raw spellings carrying that fold.
+    by_fold: BTreeMap<String, Vec<Vec<u8>>>,
+}
+
+impl HostListing {
+    fn new(entries: Vec<DirEntryMeta>) -> Self {
+        let mut exact = BTreeMap::new();
+        let mut by_fold: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+        for entry in entries {
+            let raw = entry.name.as_bytes().to_vec();
+            let folded = entry.fold_name.or_else(|| {
+                std::str::from_utf8(&raw)
+                    .ok()
+                    .map(crate::path::normalize::fold_component)
+            });
+            if let Some(f) = folded {
+                by_fold.entry(f).or_default().push(raw.clone());
+            }
+            exact.insert(raw, entry.kind);
+        }
+        Self { exact, by_fold }
+    }
+
+    /// Returns `true` if a host entry folds to `fold` under a spelling other than `name`.
+    fn has_alias(&self, fold: &str, name: &str) -> bool {
+        self.by_fold
+            .get(fold)
+            .is_some_and(|raws| raws.iter().any(|raw| raw.as_slice() != name.as_bytes()))
+    }
+}
+
+/// Spelling-exact view of the host workspace.
+///
+/// A case-insensitive (APFS/NTFS) or normalization-insensitive host `lstat("README.txt")`
+/// happily returns the metadata of `Readme.txt`. Every host probe of this adapter therefore
+/// first verifies the byte-exact spelling of every component against raw directory listings.
+/// Only directories that exist on the host as real directories are ever listed, so the cache
+/// is bounded by the trusted host tree rather than by untrusted sandbox input.
+struct HostIndex<'a> {
+    base: &'a dyn BaseSnapshot,
+    limits: &'a Limits,
+    /// Canonical directory path (`""` = root) -> listing (`None` = blocked by a symlink).
+    listings: BTreeMap<String, Option<HostListing>>,
+    /// Total number of host entries retained across all cached listings, bounded by
+    /// `max_scan_entries` so the cache never grows without limit on a huge host tree.
+    total_entries_cached: usize,
+}
+
+impl<'a> HostIndex<'a> {
+    fn new(base: &'a dyn BaseSnapshot, limits: &'a Limits) -> Self {
+        Self {
+            base,
+            limits,
+            listings: BTreeMap::new(),
+            total_entries_cached: 0,
+        }
+    }
+
+    /// Returns the cached listing of the host directory `dir` (`""` = root).
+    ///
+    /// Fails closed with [`GateError::LimitExceeded`] (`ScanEntries`) once the cumulative
+    /// number of cached host entries exceeds `max_scan_entries`.
+    fn listing(&mut self, dir: &str) -> Result<Option<&HostListing>, GateError> {
+        if !self.listings.contains_key(dir) {
+            let target = if dir.is_empty() {
+                DirTarget::Root
+            } else {
+                DirTarget::Subdir(RelPath::parse_str(dir, self.limits)?)
+            };
+            let listing = match self.base.list_dir(&target) {
+                Ok(entries) => {
+                    self.total_entries_cached =
+                        self.total_entries_cached.saturating_add(entries.len());
+                    Limits::check(
+                        LimitKind::ScanEntries,
+                        self.total_entries_cached as u64,
+                        self.limits.max_scan_entries as u64,
+                    )?;
+                    Some(HostListing::new(entries))
+                }
+                Err(GateError::SymlinkTraversal(_)) => None,
+                Err(other) => return Err(other),
+            };
+            self.listings.insert(dir.to_owned(), listing);
+        }
+        Ok(self.listings.get(dir).and_then(Option::as_ref))
+    }
+
+    /// Resolves `rel` component by component against raw host listings, reporting both
+    /// the shallowest spelling alias and the byte-exact host state.
+    fn resolve(&mut self, rel: &RelPath) -> Result<Spelling, GateError> {
+        let path = rel.as_str();
+        let mut alias = None;
+        let mut start = 0usize;
+        let mut fold_end = 0usize;
+        for (idx, (comp, fold)) in rel.components().zip(rel.folded_components()).enumerate() {
+            let parent = path.get(..start.saturating_sub(1)).unwrap_or("");
+            let end = start.saturating_add(comp.len());
+            fold_end = fold_end
+                .saturating_add(usize::from(idx > 0))
+                .saturating_add(fold.len());
+            let Some(listing) = self.listing(parent)? else {
+                return Ok(Spelling {
+                    alias,
+                    exact: Exact::Blocked,
+                });
+            };
+            if alias.is_none() && listing.has_alias(fold, comp) {
+                alias = Some(fold_end);
+            }
+            let kind = listing.exact.get(comp.as_bytes()).copied();
+            let exact = match kind {
+                None => Exact::Absent,
+                Some(kind) if end >= path.len() => Exact::Present(kind),
+                Some(BaseEntryKind::Dir) => {
+                    start = end.saturating_add(1);
+                    continue;
+                }
+                Some(BaseEntryKind::Symlink) => Exact::Blocked,
+                Some(BaseEntryKind::File | BaseEntryKind::Special(_)) => Exact::Absent,
+            };
+            return Ok(Spelling { alias, exact });
+        }
+        Ok(Spelling {
+            alias,
+            exact: Exact::Absent,
+        })
+    }
+}
+
+/// Maps every baseline path's fold key to its canonical spellings.
+fn fold_baseline(baseline: Option<&BaselineManifest>) -> BTreeMap<String, Vec<&str>> {
+    let mut out: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    if let Some(b) = baseline {
+        for key in b.entries.keys() {
+            out.entry(crate::path::normalize::fold_path(key))
+                .or_default()
+                .push(key.as_str());
+        }
+    }
+    out
+}
+
+/// Returns the fold-key prefix length ending at the shallowest component of `rel` whose
+/// canonical prefix folds onto a differently spelled baseline entry, if any.
+fn baseline_alias_len(folded: &BTreeMap<String, Vec<&str>>, rel: &RelPath) -> Option<usize> {
+    if folded.is_empty() {
+        return None;
+    }
+    let (path, fold_key) = (rel.as_str(), rel.fold_key());
+    let (mut c_end, mut f_end) = (0usize, 0usize);
+    for (idx, (comp, fold)) in rel.components().zip(rel.folded_components()).enumerate() {
+        let sep = usize::from(idx > 0);
+        c_end = c_end.saturating_add(sep).saturating_add(comp.len());
+        f_end = f_end.saturating_add(sep).saturating_add(fold.len());
+        let (Some(c), Some(f)) = (path.get(..c_end), fold_key.get(..f_end)) else {
+            return None;
+        };
+        if folded
+            .get(f)
+            .is_some_and(|spellings| spellings.iter().any(|b| *b != c))
+        {
+            return Some(f_end);
+        }
+    }
+    None
+}
+
+/// Returns `true` if `fold` itself or any of its proper ancestors is in `aliased`.
+fn fold_or_ancestor_aliased(aliased: &BTreeSet<String>, fold: &str) -> bool {
+    if aliased.is_empty() {
+        return false;
+    }
+    fold.bytes()
+        .enumerate()
+        .filter(|&(_, b)| b == b'/')
+        .any(|(i, _)| fold.get(..i).is_some_and(|p| aliased.contains(p)))
+        || aliased.contains(fold)
+}
+
 /// A planned deletion collected during the baseline comparison pass.
 struct PlannedDelete {
     path: RelPath,
@@ -226,8 +434,16 @@ struct Scan<'a> {
     /// Canonical sandbox path -> kind for every validated (non-skipped) sandbox entry.
     sandbox_kinds: BTreeMap<String, SandboxKind>,
     /// Baseline paths whose host entry must be deleted before the sandbox replacement
-    /// (explicit type change relative to the baseline).
+    /// (explicit type change relative to the baseline). Such deletes are always emitted, even
+    /// if the host entry is already gone, so Phase 1 reports the `H != B` conflict.
     replaced: BTreeSet<String>,
+    /// Spelling-exact host view (case/normalization-insensitive filesystems).
+    host: HostIndex<'a>,
+    /// Baseline fold key -> canonical baseline spellings.
+    baseline_folded: BTreeMap<String, Vec<&'a str>>,
+    /// Fold keys of sandbox entries that alias a differently spelled baseline or host entry;
+    /// baseline entries at (or beneath) these folds are never pruned.
+    aliased: BTreeSet<String>,
 }
 
 impl Scan<'_> {
@@ -289,8 +505,9 @@ impl Scan<'_> {
 
         // TransferScope: never descend into excluded directories (regular files are kept).
         if entry.kind == BaseEntryKind::Dir
-            && folded.is_some_and(|f| self.scope.is_excluded_dir_component(f))
+            && let Some(f) = folded.filter(|f| self.scope.is_excluded_dir_component(f))
         {
+            self.mark_excluded_dir_alias(dir, f);
             return Ok(None);
         }
 
@@ -406,13 +623,81 @@ impl Scan<'_> {
 
     // ----- host probing ---------------------------------------------------------------------
 
-    /// Observes the host entry at `rel`.
+    /// Records the shallowest aliased fold-key prefix of `rel` (if any) and returns whether
+    /// `rel` aliases a differently spelled entry.
+    fn record_alias(&mut self, rel: &RelPath, len: Option<usize>) -> bool {
+        let Some(len) = len else {
+            return false;
+        };
+        if let Some(prefix) = rel.fold_key().get(..len) {
+            self.aliased.insert(prefix.to_owned());
+        }
+        true
+    }
+
+    /// Detects whether `rel` (or one of its ancestors) aliases a differently spelled baseline
+    /// or host entry (case folding, NFC/NFD) and resolves its byte-exact host state.
+    ///
+    /// The shallowest aliased fold-key prefix is recorded so the corresponding baseline
+    /// spelling (and its subtree) is never pruned: a case-only or normalization-only spelling
+    /// change must never degrade into a silent delete-only plan. Callers must never treat
+    /// `H == S` as a no-op for an aliased path.
+    fn detect_spelling_alias(&mut self, rel: &RelPath) -> Result<(bool, Exact), GateError> {
+        let spelling = self.host.resolve(rel)?;
+        let len = match (
+            spelling.alias,
+            baseline_alias_len(&self.baseline_folded, rel),
+        ) {
+            (Some(h), Some(b)) => Some(h.min(b)),
+            (h, b) => h.or(b),
+        };
+        Ok((self.record_alias(rel, len), spelling.exact))
+    }
+
+    /// Records `rel` as aliased if the baseline holds a differently spelled entry of the same
+    /// fold (used on `B == S` no-op paths, where no host probe is needed).
+    fn mark_baseline_alias(&mut self, rel: &RelPath) {
+        let len = baseline_alias_len(&self.baseline_folded, rel);
+        self.record_alias(rel, len);
+    }
+
+    /// Bookkeeping for an excluded sandbox directory that is skipped without descending.
+    ///
+    /// A baseline entry carrying the same fold key (e.g. an in-scope regular file `Target`, or
+    /// a regular file `target` replaced by an excluded `target/` directory) is shadowed by the
+    /// excluded directory rather than missing from the sandbox. Its fold key is recorded as
+    /// aliased **before** the skip so it is never pruned into a silent delete-only plan.
+    fn mark_excluded_dir_alias(&mut self, dir: &DirTarget, folded_name: &str) {
+        if self.baseline_folded.is_empty() {
+            return;
+        }
+        let fold = match dir {
+            DirTarget::Root => folded_name.to_owned(),
+            DirTarget::Subdir(parent) => format!("{}/{folded_name}", parent.fold_key()),
+        };
+        if self.baseline_folded.contains_key(&fold) {
+            self.aliased.insert(fold);
+        }
+    }
+
+    /// Observes the host entry at the byte-exact spelling `rel` (`exact` from
+    /// [`Self::detect_spelling_alias`]).
     ///
     /// When `len_hint` is `Some(len)`, a host regular file of a different length is reported as
     /// [`HostState::FileDiffers`] without reading it; a host file exceeding `max_file_bytes` is
     /// reported the same way. With `len_hint = None` (two-way expectations), oversized host
     /// files fail closed with [`GateError::LimitExceeded`].
-    fn probe_host(&self, rel: &RelPath, len_hint: Option<u64>) -> Result<HostState, GateError> {
+    fn probe_host(
+        &self,
+        rel: &RelPath,
+        exact: Exact,
+        len_hint: Option<u64>,
+    ) -> Result<HostState, GateError> {
+        match exact {
+            Exact::Absent => return Ok(HostState::Absent),
+            Exact::Blocked => return Ok(HostState::Blocked),
+            Exact::Present(_) => {}
+        }
         let meta = match self.base.lstat(rel) {
             Ok(Some(meta)) => meta,
             Ok(None) => return Ok(HostState::Absent),
@@ -451,23 +736,10 @@ impl Scan<'_> {
         }
     }
 
-    /// Returns `true` if the host entry kind is a directory (never reads host file content).
-    fn host_is_dir(&self, rel: &RelPath) -> Result<bool, GateError> {
-        match self.base.lstat(rel) {
-            Ok(meta) => Ok(meta.is_some_and(|m| m.kind == BaseEntryKind::Dir)),
-            Err(GateError::SymlinkTraversal(_)) => Ok(false),
-            Err(other) => Err(other),
-        }
-    }
-
-    /// Returns `true` if any host entry exists at `rel` (a symlinked parent counts as present
-    /// so the virtual tree reports the symlink chain).
-    fn host_exists(&self, rel: &RelPath) -> Result<bool, GateError> {
-        match self.base.lstat(rel) {
-            Ok(meta) => Ok(meta.is_some()),
-            Err(GateError::SymlinkTraversal(_)) => Ok(true),
-            Err(other) => Err(other),
-        }
+    /// Returns `true` if any host entry exists at the byte-exact spelling `rel` (a symlinked
+    /// parent counts as present so the virtual tree reports the symlink chain).
+    fn host_exists(&mut self, rel: &RelPath) -> Result<bool, GateError> {
+        Ok(self.host.resolve(rel)?.exact != Exact::Absent)
     }
 
     // ----- per-kind decisions ---------------------------------------------------------------
@@ -486,51 +758,53 @@ impl Scan<'_> {
         };
 
         let expected = if let Some(b) = self.baseline {
-            match b.entries.get(rel.as_str()) {
+            let b_entry = b.entries.get(rel.as_str());
+            // B == S at the byte-exact spelling: untouched in the sandbox; concurrent host
+            // edits are preserved.
+            if let Some(BaselineEntry::File {
+                mode: b_mode,
+                sha256: b_sha,
+            }) = b_entry
+                && plain
+                && s_sha == *b_sha
+                && s_norm == normalize_file_mode(*b_mode)
+            {
+                self.mark_baseline_alias(rel);
+                return Ok(());
+            }
+            let (alias, exact) = self.detect_spelling_alias(rel)?;
+            // H == S: identical post-image already on the host (never for aliased spellings).
+            if !alias && host_is_s(&self.probe_host(rel, exact, Some(s_len))?) {
+                return Ok(());
+            }
+            match b_entry {
                 Some(BaselineEntry::File {
                     mode: b_mode,
                     sha256: b_sha,
                 }) => {
-                    let b_norm = normalize_file_mode(*b_mode);
-                    // B == S: untouched in the sandbox; concurrent host edits are preserved.
-                    if plain && s_sha == *b_sha && s_norm == b_norm {
-                        return Ok(());
-                    }
-                    // H == S: identical post-image already on the host.
-                    if host_is_s(&self.probe_host(rel, Some(s_len))?) {
-                        return Ok(());
-                    }
                     let expected = BaseExpectation::must_match_file(*b_sha, *b_mode);
                     if plain && s_sha == *b_sha {
                         return self.push_other(DeltaOp::ModeChange {
                             rel_path: raw_of(rel),
-                            old_mode: b_norm,
+                            old_mode: normalize_file_mode(*b_mode),
                             new_mode: s_norm,
                             expected,
                         });
                     }
                     expected
                 }
-                None => {
-                    if host_is_s(&self.probe_host(rel, Some(s_len))?) {
-                        return Ok(());
-                    }
-                    BaseExpectation::MustNotExist
-                }
+                None => BaseExpectation::MustNotExist,
                 Some(BaselineEntry::Dir | BaselineEntry::Symlink { .. }) => {
-                    match self.probe_host(rel, Some(s_len))? {
-                        h if host_is_s(&h) => return Ok(()),
-                        HostState::Absent => {}
-                        _ => {
-                            self.replaced.insert(rel.as_str().to_owned());
-                        }
-                    }
+                    // Explicit type change: the baseline entry is always deleted (bound to B),
+                    // even if the host entry is already gone, preserving the conflict.
+                    self.replaced.insert(rel.as_str().to_owned());
                     BaseExpectation::MustNotExist
                 }
             }
         } else {
-            match self.probe_host(rel, None)? {
-                h if host_is_s(&h) => return Ok(()),
+            let (alias, exact) = self.detect_spelling_alias(rel)?;
+            match self.probe_host(rel, exact, None)? {
+                h if !alias && host_is_s(&h) => return Ok(()),
                 HostState::File {
                     sha256: h_sha,
                     mode: h_mode,
@@ -546,8 +820,9 @@ impl Scan<'_> {
                     }
                     expected
                 }
-                // Directory, symlink, special node, or symlinked parent on the host: emit a
-                // creation so the virtual tree reports the implicit type change / symlink chain.
+                // Directory, symlink, special node, symlinked parent, or a differently spelled
+                // alias on the host: emit a creation so the virtual tree reports the implicit
+                // type change / symlink chain / case collision.
                 _ => BaseExpectation::MustNotExist,
             }
         };
@@ -575,26 +850,24 @@ impl Scan<'_> {
 
     /// Decides the operation (if any) for a directory present in the sandbox.
     fn decide_dir(&mut self, rel: &RelPath) -> Result<(), GateError> {
-        if let Some(b) = self.baseline {
-            match b.entries.get(rel.as_str()) {
-                // B == S.
-                Some(BaselineEntry::Dir) => return Ok(()),
-                None => {}
-                Some(BaselineEntry::File { .. } | BaselineEntry::Symlink { .. }) => {
-                    if self.host_is_dir(rel)? {
-                        return Ok(());
-                    }
-                    if self.host_exists(rel)? {
-                        self.replaced.insert(rel.as_str().to_owned());
-                    }
-                    return self.push_create_dir(raw_of(rel));
-                }
-            }
-        }
-        // H == S (already a directory) is a no-op; anything else (absent, file, symlink,
-        // special node, symlinked parent) is emitted so the virtual tree can judge it.
-        if self.host_is_dir(rel)? {
+        let b_entry = self.baseline.and_then(|b| b.entries.get(rel.as_str()));
+        // B == S at the byte-exact spelling.
+        if matches!(b_entry, Some(BaselineEntry::Dir)) {
+            self.mark_baseline_alias(rel);
             return Ok(());
+        }
+        let (alias, exact) = self.detect_spelling_alias(rel)?;
+        // H == S (already a directory at the byte-exact spelling) is a no-op unless the path
+        // aliases a differently spelled entry; anything else (absent, file, symlink, special
+        // node, symlinked parent, spelling alias) is emitted so the virtual tree can judge it.
+        if !alias && exact == Exact::Present(BaseEntryKind::Dir) {
+            return Ok(());
+        }
+        if b_entry.is_some() {
+            // Explicit type change (`File`/`Symlink` -> `Dir`): always delete the baseline
+            // entry (bound to B), even if the host entry is already gone, so Phase 1 reports
+            // `H != B` as base drift instead of silently erasing the three-way conflict.
+            self.replaced.insert(rel.as_str().to_owned());
         }
         self.push_create_dir(raw_of(rel))
     }
@@ -610,10 +883,12 @@ impl Scan<'_> {
             if let Some(BaselineEntry::Symlink { target: b_target }) = b_entry
                 && *b_target == target
             {
+                self.mark_baseline_alias(rel);
                 return Ok(());
             }
-            let host = self.probe_host(rel, Some(0))?;
-            if matches!(&host, HostState::Symlink(Some(t)) if *t == target) {
+            let (alias, exact) = self.detect_spelling_alias(rel)?;
+            let host = self.probe_host(rel, exact, Some(0))?;
+            if !alias && matches!(&host, HostState::Symlink(Some(t)) if *t == target) {
                 return Ok(());
             }
             match b_entry {
@@ -623,15 +898,15 @@ impl Scan<'_> {
                     }
                 }
                 Some(_) => {
-                    if host != HostState::Absent {
-                        self.replaced.insert(rel.as_str().to_owned());
-                    }
+                    // Explicit type change (bound to B even if the host entry is gone).
+                    self.replaced.insert(rel.as_str().to_owned());
                     BaseExpectation::MustNotExist
                 }
                 None => BaseExpectation::MustNotExist,
             }
         } else {
-            match self.probe_host(rel, None)? {
+            let (_, exact) = self.detect_spelling_alias(rel)?;
+            match self.probe_host(rel, exact, None)? {
                 HostState::Symlink(Some(t)) => BaseExpectation::MustMatchSymlink { target: t },
                 HostState::Dir => BaseExpectation::MustBeDir,
                 HostState::File { sha256, mode } => BaseExpectation::must_match_file(sha256, mode),
@@ -649,12 +924,14 @@ impl Scan<'_> {
 
     /// Collects baseline-bound deletions:
     ///
-    /// - baseline entries replaced by a different sandbox entry kind (always, when the host
-    ///   entry still exists),
+    /// - baseline entries replaced by a different sandbox entry kind (always, even if the host
+    ///   entry is already gone, so Phase 1 reports a concurrent host change as base drift),
     /// - baseline entries beneath a sandbox path that is no longer a directory (always), and
     /// - baseline entries missing from the sandbox (only with `detect_deletes`).
     ///
-    /// Entries already absent on the host (`H == S`) produce no operation.
+    /// Missing entries already absent on the host at their byte-exact spelling (`H == S`)
+    /// produce no operation. Missing entries whose fold key (or an ancestor fold key) aliases
+    /// a differently spelled sandbox entry are never pruned.
     fn collect_deletes(
         &mut self,
         baseline: &BaselineManifest,
@@ -674,13 +951,19 @@ impl Scan<'_> {
             if self.scope.is_path_excluded(&rel, is_dir) {
                 continue;
             }
-            let wanted = if s_kind.is_some() {
-                self.replaced.contains(b_path)
+            if s_kind.is_some() {
+                // Explicit type change: bound to B regardless of the current host state.
+                if !self.replaced.contains(b_path) {
+                    continue;
+                }
             } else {
-                detect_deletes || self.has_non_dir_sandbox_ancestor(&rel)
-            };
-            if !wanted || !self.host_exists(&rel)? {
-                continue;
+                let wanted = detect_deletes || self.has_non_dir_sandbox_ancestor(&rel);
+                if !wanted
+                    || fold_or_ancestor_aliased(&self.aliased, rel.fold_key())
+                    || !self.host_exists(&rel)?
+                {
+                    continue;
+                }
             }
             self.deletes.push(PlannedDelete {
                 path: rel,
@@ -1713,6 +1996,290 @@ mod tests {
                 .any(|f| f.rule_id.starts_with("PS-TIER1")),
             "{:?}",
             rules(&report)
+        );
+    }
+
+    // ----- case-alias & type-change regressions -------------------------------------------
+
+    /// Mock host node: `Some((bytes, mode))` for files, `None` for directories.
+    type MockNode = Option<(Vec<u8>, u32)>;
+    /// Mock host item: on-disk spelling and borrowed node.
+    type MockItem<'a> = (&'a str, Option<(&'a [u8], u32)>);
+
+    /// In-memory host simulating a case- and normalization-insensitive filesystem (APFS):
+    /// lookups match by fold key, while `list_dir` reports the stored on-disk spelling.
+    struct CaseInsensitiveHost {
+        /// Fold key -> (on-disk spelling, node).
+        entries: BTreeMap<String, (String, MockNode)>,
+    }
+
+    impl CaseInsensitiveHost {
+        fn new(items: &[MockItem<'_>]) -> Self {
+            let entries = items
+                .iter()
+                .map(|(path, node)| {
+                    (
+                        crate::path::normalize::fold_path(path),
+                        ((*path).to_owned(), node.map(|(b, m)| (b.to_vec(), m))),
+                    )
+                })
+                .collect();
+            Self { entries }
+        }
+
+        fn meta(node: Option<&(Vec<u8>, u32)>) -> crate::types::BaseMeta {
+            crate::types::BaseMeta {
+                kind: if node.is_some() {
+                    BaseEntryKind::File
+                } else {
+                    BaseEntryKind::Dir
+                },
+                mode: node.map_or(0o755, |(_, m)| *m),
+                len: node.map_or(0, |(b, _)| b.len() as u64),
+                dev: 9,
+                ino: 42,
+                nlink: 1,
+            }
+        }
+    }
+
+    impl BaseSnapshot for CaseInsensitiveHost {
+        fn lstat(&self, rel: &RelPath) -> Result<Option<crate::types::BaseMeta>, GateError> {
+            Ok(self
+                .entries
+                .get(rel.fold_key())
+                .map(|(_, node)| Self::meta(node.as_ref())))
+        }
+        fn read_file_nofollow(
+            &self,
+            rel: &RelPath,
+            _max: u64,
+        ) -> Result<Option<BaseFile>, GateError> {
+            Ok(match self.entries.get(rel.fold_key()) {
+                Some((_, Some(node))) => Some(BaseFile {
+                    meta: Self::meta(Some(node)),
+                    bytes: node.0.clone(),
+                    sha256: sha256_bytes(&node.0),
+                }),
+                _ => None,
+            })
+        }
+        fn read_link(&self, _rel: &RelPath) -> Result<Option<Vec<u8>>, GateError> {
+            Ok(None)
+        }
+        fn list_dir(&self, dir: &DirTarget) -> Result<Vec<DirEntryMeta>, GateError> {
+            let parent_fold = match dir {
+                DirTarget::Root => String::new(),
+                DirTarget::Subdir(p) => p.fold_key().to_owned(),
+            };
+            let mut out: Vec<DirEntryMeta> = self
+                .entries
+                .iter()
+                .filter_map(|(fold, (spelling, node))| {
+                    let (fparent, _) = fold.rsplit_once('/').unwrap_or(("", fold));
+                    if fparent != parent_fold {
+                        return None;
+                    }
+                    let name = spelling
+                        .rsplit_once('/')
+                        .map_or(spelling.as_str(), |(_, n)| n);
+                    Some(DirEntryMeta {
+                        name: RawPath::from(name),
+                        fold_name: Some(crate::path::normalize::fold_component(name)),
+                        kind: Self::meta(node.as_ref()).kind,
+                    })
+                })
+                .collect();
+            out.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+            Ok(out)
+        }
+    }
+
+    fn manifest(entries: &[(&str, BaselineEntry)]) -> BaselineManifest {
+        BaselineManifest {
+            schema_version: 1,
+            complete: true,
+            scope: TransferScope::default(),
+            entries: entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        }
+    }
+
+    fn assert_case_collision(cs: &ChangeSet, host: &dyn BaseSnapshot) {
+        let report = evaluate(cs, host, &Policy::default());
+        assert_eq!(report.verdict, Verdict::Error, "{:?}", rules(&report));
+        assert!(
+            has_rule(&report, crate::vtree::RULE_CASE_COLLISION),
+            "{:?}",
+            rules(&report)
+        );
+        assert!(report.plan().is_none());
+    }
+
+    #[test]
+    fn a1_c2_case_or_normalization_alias_never_becomes_delete_only_plan() {
+        let body: &[u8] = b"hello\n";
+        let limits = Limits::default();
+        // (host/baseline spelling, sandbox spelling): case-only and NFC-vs-NFD changes.
+        for (host_name, sandbox_name) in [
+            ("Readme.txt", "README.txt"),
+            ("caf\u{e9}.txt", "cafe\u{301}.txt"),
+        ] {
+            let e = env();
+            write(&e.sandbox, sandbox_name, body);
+            let host = CaseInsensitiveHost::new(&[(host_name, Some((body, 0o644)))]);
+            // The mock really is insensitive: `lstat` of the sandbox spelling hits the host file.
+            let s_rel = RelPath::parse_str(sandbox_name, &limits).unwrap();
+            assert!(host.lstat(&s_rel).unwrap().is_some());
+            let b = manifest(&[(
+                host_name,
+                BaselineEntry::File {
+                    mode: 0o644,
+                    sha256: sha256_bytes(body),
+                },
+            )]);
+            for detect_deletes in [true, false] {
+                let opts = DirDeltaOptions {
+                    scope: b.scope.clone(),
+                    detect_deletes,
+                };
+                let cs = from_directory_delta(&e.sandbox, &host, Some(&b), &opts, &limits).unwrap();
+                assert_eq!(
+                    summary(&cs),
+                    vec![s(OpKind::UpsertFile, sandbox_name)],
+                    "no prune of {host_name}"
+                );
+                assert_eq!(expected_of(&cs.ops[0]), &BaseExpectation::MustNotExist);
+                assert_case_collision(&cs, &host);
+            }
+            // Two-way quickstart: the insensitive `lstat` hit is never mistaken for `H == S`.
+            let cs = from_directory_delta(
+                &e.sandbox,
+                &host,
+                None,
+                &DirDeltaOptions::default(),
+                &limits,
+            )
+            .unwrap();
+            assert_eq!(summary(&cs), vec![s(OpKind::UpsertFile, sandbox_name)]);
+            assert_eq!(expected_of(&cs.ops[0]), &BaseExpectation::MustNotExist);
+            assert_case_collision(&cs, &host);
+        }
+    }
+
+    #[test]
+    fn a1_c2_aliased_directory_blocks_pruning_of_its_subtree() {
+        let e = env();
+        write(&e.sandbox, "docs/a.txt", b"a\n");
+        let host = CaseInsensitiveHost::new(&[
+            ("Docs", None),
+            ("Docs/a.txt", Some((b"a\n", 0o644))),
+            ("Docs/old.txt", Some((b"old\n", 0o644))),
+        ]);
+        let file = |bytes: &[u8]| BaselineEntry::File {
+            mode: 0o644,
+            sha256: sha256_bytes(bytes),
+        };
+        let b = manifest(&[
+            ("Docs", BaselineEntry::Dir),
+            ("Docs/a.txt", file(b"a\n")),
+            ("Docs/old.txt", file(b"old\n")),
+        ]);
+        let opts = DirDeltaOptions {
+            scope: b.scope.clone(),
+            detect_deletes: true,
+        };
+        let cs =
+            from_directory_delta(&e.sandbox, &host, Some(&b), &opts, &Limits::default()).unwrap();
+        assert!(
+            !cs.ops.iter().any(|op| op.kind() == OpKind::Delete),
+            "{:?}",
+            summary(&cs)
+        );
+        assert_eq!(
+            summary(&cs),
+            vec![
+                s(OpKind::CreateDir, "docs"),
+                s(OpKind::UpsertFile, "docs/a.txt"),
+            ]
+        );
+        assert_case_collision(&cs, &host);
+    }
+
+    #[test]
+    fn a1_c2_case_only_rename_on_case_sensitive_host_is_rejected_not_pruned() {
+        let e = env();
+        write(&e.host, "Readme.txt", b"hello\n");
+        let b = capture(&e, TransferScope::default());
+        write(&e.sandbox, "README.txt", b"hello\n");
+        let cs = three_way(&e, &b, true);
+        assert_eq!(summary(&cs), vec![s(OpKind::UpsertFile, "README.txt")]);
+        assert_eq!(expected_of(&cs.ops[0]), &BaseExpectation::MustNotExist);
+        let report = eval(&e, &cs);
+        assert_eq!(report.verdict, Verdict::Error, "{:?}", rules(&report));
+        assert!(has_rule(&report, crate::vtree::RULE_CASE_COLLISION));
+    }
+
+    #[test]
+    fn a1_m2_type_change_with_absent_host_preserves_three_way_conflict() {
+        // B = File("x"), S = Dir("x"), H = Absent.
+        let e = env();
+        both(&e, "x", b"file\n");
+        let b = capture(&e, TransferScope::default());
+        std::fs::remove_file(e.host.join("x")).unwrap();
+        std::fs::remove_file(e.sandbox.join("x")).unwrap();
+        std::fs::create_dir(e.sandbox.join("x")).unwrap();
+        for detect_deletes in [false, true] {
+            let cs = three_way(&e, &b, detect_deletes);
+            assert_eq!(
+                cs.ops,
+                vec![
+                    DeltaOp::Delete {
+                        rel_path: RawPath::from("x"),
+                        expected: file_exp(b"file\n", 0o644),
+                    },
+                    DeltaOp::CreateDir {
+                        rel_path: RawPath::from("x"),
+                        expected: BaseExpectation::MustNotExist,
+                    },
+                ]
+            );
+        }
+
+        // B = Dir("x"), S = File("x"), H = Absent.
+        let e = env();
+        std::fs::create_dir(e.host.join("x")).unwrap();
+        let b = capture(&e, TransferScope::default());
+        std::fs::remove_dir(e.host.join("x")).unwrap();
+        write(&e.sandbox, "x", b"now a file\n");
+        for detect_deletes in [false, true] {
+            let cs = three_way(&e, &b, detect_deletes);
+            assert_eq!(
+                summary(&cs),
+                vec![s(OpKind::Delete, "x"), s(OpKind::UpsertFile, "x")]
+            );
+            assert_eq!(expected_of(&cs.ops[0]), &BaseExpectation::MustBeDir);
+            assert_eq!(expected_of(&cs.ops[1]), &BaseExpectation::MustNotExist);
+        }
+
+        // B = Symlink("x"), S = File("x"), H = Absent.
+        let e = env();
+        symlink("target", e.host.join("x")).unwrap();
+        let b = capture(&e, TransferScope::default());
+        std::fs::remove_file(e.host.join("x")).unwrap();
+        write(&e.sandbox, "x", b"file\n");
+        let cs = three_way(&e, &b, false);
+        assert_eq!(
+            summary(&cs),
+            vec![s(OpKind::Delete, "x"), s(OpKind::UpsertFile, "x")]
+        );
+        assert_eq!(
+            expected_of(&cs.ops[0]),
+            &BaseExpectation::MustMatchSymlink {
+                target: b"target".to_vec()
+            }
         );
     }
 

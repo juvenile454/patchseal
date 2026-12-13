@@ -26,9 +26,9 @@ use std::io::{ErrorKind, Read};
 use crate::error::{GateError, LimitKind, escape_raw_bytes};
 use crate::snapshot::{BaselineEntry, BaselineManifest};
 use crate::types::{
-    BaseEntryKind, BaseExpectation, BaseSnapshot, ChangeSet, ContentSource, DeltaOp, Limits,
-    RawPath, RelPath, SourceKind, SyncMode, TransferScope, encode_hex, normalize_file_mode,
-    sha256_bytes,
+    BaseEntryKind, BaseExpectation, BaseSnapshot, ChangeSet, ContentSource, DeltaOp, DirEntryMeta,
+    DirTarget, Limits, RawPath, RelPath, SourceKind, SyncMode, TransferScope, encode_hex,
+    normalize_file_mode, sha256_bytes,
 };
 
 /// Configuration options for [`from_tar_archive`].
@@ -60,6 +60,20 @@ const GITDIR_PREFIX: &[u8] = b"gitdir: ";
 ///
 /// Operations are ordered deterministically: pruning deletes first (deepest first, reverse byte
 /// order), followed by all archive-derived operations in ascending canonical byte order.
+///
+/// Host probes verify the byte-exact spelling of every path component against raw host
+/// directory listings, so a case- or normalization-insensitive host never turns a spelling
+/// alias (`README.txt` vs `Readme.txt`, NFC vs NFD) into an `H == S` no-op, and baseline
+/// entries aliased by a differently spelled archive member are never pruned.
+///
+/// # Errors
+///
+/// Returns [`GateError::TarFormat`] for any stream outside the producer profile,
+/// [`GateError::InvalidPath`] for non-canonical member paths, and
+/// [`GateError::LimitExceeded`] when `max_scan_entries` (every member header, including the
+/// root `.` entry and scope-excluded members), `max_tar_stream_bytes`, `max_file_bytes`,
+/// `max_total_delta_bytes`, `max_delta_ops`, `max_pax_bytes`, or `max_path_bytes` is exceeded,
+/// plus any baseline-validation or host I/O error.
 pub fn from_tar_archive<R: Read>(
     reader: R,
     base: &dyn BaseSnapshot,
@@ -69,10 +83,19 @@ pub fn from_tar_archive<R: Read>(
 ) -> Result<ChangeSet, GateError> {
     let sync_mode = validate_baseline(baseline, opts)?;
     let scope = opts.scope.normalized();
+    let prune_manifest = if opts.prune_missing_as_deletes {
+        Some(baseline.ok_or_else(baseline_required)?)
+    } else {
+        None
+    };
 
     let mut tar = TarReader::new(reader, limits);
+    let mut differ = Differ::new(base, baseline, limits);
+    // Bounded by `max_scan_entries` (enforced per member header inside `TarReader`).
     let mut seen_folded: BTreeSet<String> = BTreeSet::new();
-    let mut present: BTreeSet<String> = BTreeSet::new();
+    // Borrowed baseline keys present in the archive; empty unless pruning was requested and
+    // never larger than the baseline itself.
+    let mut present: BTreeSet<&str> = BTreeSet::new();
     let mut root_seen = false;
     let mut ops: Vec<(String, DeltaOp)> = Vec::new();
     let mut retained_bytes: u64 = 0;
@@ -97,12 +120,9 @@ pub fn from_tar_archive<R: Read>(
                 escape_raw_bytes(rel.as_str().as_bytes())
             )));
         }
-        let mut ancestor = rel.parent();
-        while let Some(p) = ancestor {
-            ancestor = p.parent();
-            present.insert(p.as_str().to_owned());
+        if let Some(manifest) = prune_manifest {
+            record_present(manifest, rel.as_str(), &mut present);
         }
-        present.insert(rel.as_str().to_owned());
 
         let entry = match member.kind {
             MemberKind::File { mode, content } => {
@@ -121,9 +141,12 @@ pub fn from_tar_archive<R: Read>(
             MemberKind::Symlink { target } => Entry::Symlink { target },
         };
         if scope.is_path_excluded(&rel, is_dir) {
+            // Bookkeeping before the skip: a baseline entry folding onto this excluded path
+            // (or onto one of its ancestors) is shadowed, not missing, and is never pruned.
+            differ.mark_excluded_alias(&rel);
             continue;
         }
-        if let Some(op) = build_op(&rel, entry, baseline, base, limits)? {
+        if let Some(op) = differ.build_op(&rel, entry)? {
             if let DeltaOp::UpsertFile { content, .. } = &op {
                 retained_bytes = retained_bytes.saturating_add(content.len());
                 Limits::check(
@@ -144,10 +167,9 @@ pub fn from_tar_archive<R: Read>(
     ops.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
     let mut deletes: Vec<(String, DeltaOp)> = Vec::new();
-    if opts.prune_missing_as_deletes {
-        let manifest = baseline.ok_or_else(baseline_required)?;
+    if let Some(manifest) = prune_manifest {
         for (key, b_entry) in &manifest.entries {
-            if present.contains(key) {
+            if present.contains(key.as_str()) {
                 continue;
             }
             let rel = RelPath::parse_str(key, limits)?;
@@ -157,7 +179,12 @@ pub fn from_tar_archive<R: Read>(
             if scope.is_path_excluded(&rel, *b_entry == BaselineEntry::Dir) {
                 continue;
             }
-            if matches!(base.lstat(&rel), Ok(None)) {
+            // A case-only / normalization-only spelling change never prunes the old spelling.
+            if fold_or_ancestor_aliased(&differ.aliased, rel.fold_key()) {
+                continue;
+            }
+            // Already absent on the host at the byte-exact spelling (`H == S`).
+            if differ.host.resolve(&rel)?.exact == Exact::Absent {
                 continue;
             }
             Limits::check(
@@ -196,6 +223,23 @@ fn baseline_required() -> GateError {
     GateError::BaselineRequired(
         "prune_missing_as_deletes requires a complete BaselineManifest".to_owned(),
     )
+}
+
+/// Records `path` and its ancestors as present in the archive, but only where they exist in
+/// `manifest`: pruning exclusively asks whether a baseline entry is present, so the set holds
+/// borrowed baseline keys, never outgrows the baseline, and is never amplified by untrusted
+/// deep archive paths.
+fn record_present<'m>(manifest: &'m BaselineManifest, path: &str, present: &mut BTreeSet<&'m str>) {
+    let ancestors = path
+        .bytes()
+        .enumerate()
+        .filter(|&(_, b)| b == b'/')
+        .filter_map(|(i, _)| path.get(..i));
+    for candidate in ancestors.chain(std::iter::once(path)) {
+        if let Some((key, _)) = manifest.entries.get_key_value(candidate) {
+            present.insert(key.as_str());
+        }
+    }
 }
 
 /// Validates the optional baseline against `opts` and derives the [`SyncMode`].
@@ -304,42 +348,21 @@ impl HostState {
     }
 }
 
-fn host_state(
-    base: &dyn BaseSnapshot,
-    rel: &RelPath,
-    limits: &Limits,
-) -> Result<HostState, GateError> {
-    let meta = match base.lstat(rel) {
-        Ok(Some(meta)) => meta,
-        Ok(None) => return Ok(HostState::Absent),
-        Err(GateError::SymlinkTraversal(_)) => return Ok(HostState::Unknown),
-        Err(err) => return Err(err),
-    };
-    match meta.kind {
-        BaseEntryKind::Dir => Ok(HostState::Dir),
-        BaseEntryKind::File => match base.read_file_nofollow(rel, limits.max_file_bytes) {
-            Ok(Some(file)) => Ok(HostState::File {
-                sha256: file.sha256,
-                mode: file.meta.mode,
-            }),
-            Ok(None) => Ok(HostState::Absent),
-            Err(GateError::SymlinkTraversal(_)) => Ok(HostState::Unknown),
-            Err(err) => Err(err),
-        },
-        BaseEntryKind::Symlink => match base.read_link(rel) {
-            Ok(Some(target)) => Ok(HostState::Symlink(target)),
-            Ok(None) => Ok(HostState::Absent),
-            Err(GateError::SymlinkTraversal(_)) => Ok(HostState::Unknown),
-            Err(err) => Err(err),
-        },
-        BaseEntryKind::Special(kind) => Err(crate::fs_safe::special_node_error(rel.as_str(), kind)),
-    }
+/// SUID, SGID, and sticky permission bits.
+const SPECIAL_MODE_BITS: u32 = 0o7000;
+
+/// Returns `true` if `mode` carries no SUID/SGID/sticky bits (such members are never
+/// suppressed as unchanged, so they always reach policy as `PS-TIER1-SPECIAL-MODE`).
+const fn is_plain_mode(mode: u32) -> bool {
+    mode & SPECIAL_MODE_BITS == 0
 }
 
 fn host_matches(entry: &Entry, host: &HostState) -> bool {
     match (entry, host) {
         (Entry::File { mode, sha256, .. }, HostState::File { sha256: h, mode: m }) => {
-            sha256 == h && normalize_file_mode(*mode) == normalize_file_mode(*m)
+            is_plain_mode(*mode)
+                && sha256 == h
+                && normalize_file_mode(*mode) == normalize_file_mode(*m)
         }
         (Entry::Dir, HostState::Dir) => true,
         (Entry::Symlink { target }, HostState::Symlink(t)) => target == t,
@@ -350,7 +373,9 @@ fn host_matches(entry: &Entry, host: &HostState) -> bool {
 fn baseline_matches(entry: &Entry, b: &BaselineEntry) -> bool {
     match (entry, b) {
         (Entry::File { mode, sha256, .. }, BaselineEntry::File { mode: m, sha256: h }) => {
-            sha256 == h && normalize_file_mode(*mode) == normalize_file_mode(*m)
+            is_plain_mode(*mode)
+                && sha256 == h
+                && normalize_file_mode(*mode) == normalize_file_mode(*m)
         }
         (Entry::Dir, BaselineEntry::Dir) => true,
         (Entry::Symlink { target }, BaselineEntry::Symlink { target: t }) => target == t,
@@ -358,77 +383,394 @@ fn baseline_matches(entry: &Entry, b: &BaselineEntry) -> bool {
     }
 }
 
-/// Applies the three-way (`baseline == Some`) or two-way rules to one archive entry.
-fn build_op(
-    rel: &RelPath,
-    entry: Entry,
-    baseline: Option<&BaselineManifest>,
-    base: &dyn BaseSnapshot,
-    limits: &Limits,
-) -> Result<Option<DeltaOp>, GateError> {
-    let (expected, mode_only_from) = if let Some(manifest) = baseline {
-        let b = manifest.entries.get(rel.as_str());
-        if b.is_some_and(|b| baseline_matches(&entry, b)) {
-            return Ok(None);
-        }
-        if host_matches(&entry, &host_state(base, rel, limits)?) {
-            return Ok(None);
-        }
-        let mode_only = match (b, &entry) {
-            (Some(BaselineEntry::File { mode, sha256 }), Entry::File { sha256: s, .. })
-                if sha256 == s =>
-            {
-                Some(*mode)
-            }
-            _ => None,
-        };
-        (
-            b.map_or(BaseExpectation::MustNotExist, BaselineEntry::to_expectation),
-            mode_only,
-        )
-    } else {
-        let host = host_state(base, rel, limits)?;
-        if host_matches(&entry, &host) {
-            return Ok(None);
-        }
-        let mode_only = match (&host, &entry) {
-            (HostState::File { sha256, mode }, Entry::File { sha256: s, .. }) if sha256 == s => {
-                Some(*mode)
-            }
-            _ => None,
-        };
-        (host.expectation(), mode_only)
-    };
+// ----- spelling-exact host view ------------------------------------------------------------
 
-    let rel_path = RawPath::from_str_bytes(rel.as_str());
-    Ok(Some(match entry {
-        Entry::File {
-            mode,
-            content,
-            sha256,
-        } => match mode_only_from {
-            Some(old_mode) => DeltaOp::ModeChange {
-                rel_path,
-                old_mode,
-                new_mode: mode,
-                expected,
+/// Exact-spelling state of a path on the host, derived from raw directory listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exact {
+    /// Every component exists on the host with byte-identical spelling.
+    Present,
+    /// No host entry exists at the byte-exact spelling (`ENOENT` / `ENOTDIR` semantics).
+    Absent,
+    /// A host ancestor is a symlink (or cannot be listed without following one).
+    Blocked,
+}
+
+/// Result of resolving a path against raw host directory listings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spelling {
+    /// Byte length of the fold-key prefix ending at the shallowest component that
+    /// case/Unicode-folds onto a differently spelled host entry, if any.
+    alias: Option<usize>,
+    /// Byte-exact host state.
+    exact: Exact,
+}
+
+/// Cached raw listing of one host directory, indexed by exact and folded name.
+struct HostListing {
+    /// Raw entry name -> entry kind.
+    exact: BTreeMap<Vec<u8>, BaseEntryKind>,
+    /// Folded entry name -> raw spellings carrying that fold.
+    by_fold: BTreeMap<String, Vec<Vec<u8>>>,
+}
+
+impl HostListing {
+    fn new(entries: Vec<DirEntryMeta>) -> Self {
+        let mut exact = BTreeMap::new();
+        let mut by_fold: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+        for entry in entries {
+            let raw = entry.name.as_bytes().to_vec();
+            let folded = entry.fold_name.or_else(|| {
+                std::str::from_utf8(&raw)
+                    .ok()
+                    .map(crate::path::normalize::fold_component)
+            });
+            if let Some(f) = folded {
+                by_fold.entry(f).or_default().push(raw.clone());
+            }
+            exact.insert(raw, entry.kind);
+        }
+        Self { exact, by_fold }
+    }
+
+    /// Returns `true` if a host entry folds to `fold` under a spelling other than `name`.
+    fn has_alias(&self, fold: &str, name: &str) -> bool {
+        self.by_fold
+            .get(fold)
+            .is_some_and(|raws| raws.iter().any(|raw| raw.as_slice() != name.as_bytes()))
+    }
+}
+
+/// Spelling-exact view of the host workspace.
+///
+/// A case-insensitive (APFS/NTFS) or normalization-insensitive host `lstat("README.txt")`
+/// happily returns the metadata of `Readme.txt`, so every host probe first verifies the
+/// byte-exact spelling of every component against raw directory listings. Only directories
+/// that exist on the host as real directories are ever listed, so the cache is bounded by the
+/// trusted host tree rather than by untrusted (implicit) archive parent paths.
+struct HostIndex<'a> {
+    base: &'a dyn BaseSnapshot,
+    limits: &'a Limits,
+    /// Canonical directory path (`""` = root) -> listing (`None` = blocked by a symlink).
+    listings: BTreeMap<String, Option<HostListing>>,
+    /// Total number of host entries retained across all cached listings, bounded by
+    /// `max_scan_entries` so the cache never grows without limit on a huge host tree.
+    total_entries_cached: usize,
+}
+
+impl<'a> HostIndex<'a> {
+    fn new(base: &'a dyn BaseSnapshot, limits: &'a Limits) -> Self {
+        Self {
+            base,
+            limits,
+            listings: BTreeMap::new(),
+            total_entries_cached: 0,
+        }
+    }
+
+    /// Returns the cached listing of the host directory `dir` (`""` = root).
+    ///
+    /// Fails closed with [`GateError::LimitExceeded`] (`ScanEntries`) once the cumulative
+    /// number of cached host entries exceeds `max_scan_entries`.
+    fn listing(&mut self, dir: &str) -> Result<Option<&HostListing>, GateError> {
+        if !self.listings.contains_key(dir) {
+            let target = if dir.is_empty() {
+                DirTarget::Root
+            } else {
+                DirTarget::Subdir(RelPath::parse_str(dir, self.limits)?)
+            };
+            let listing = match self.base.list_dir(&target) {
+                Ok(entries) => {
+                    self.total_entries_cached =
+                        self.total_entries_cached.saturating_add(entries.len());
+                    Limits::check(
+                        LimitKind::ScanEntries,
+                        self.total_entries_cached as u64,
+                        self.limits.max_scan_entries as u64,
+                    )?;
+                    Some(HostListing::new(entries))
+                }
+                Err(GateError::SymlinkTraversal(_)) => None,
+                Err(other) => return Err(other),
+            };
+            self.listings.insert(dir.to_owned(), listing);
+        }
+        Ok(self.listings.get(dir).and_then(Option::as_ref))
+    }
+
+    /// Resolves `rel` component by component against raw host listings, reporting both
+    /// the shallowest spelling alias and the byte-exact host state.
+    fn resolve(&mut self, rel: &RelPath) -> Result<Spelling, GateError> {
+        let path = rel.as_str();
+        let mut alias = None;
+        let mut start = 0usize;
+        let mut fold_end = 0usize;
+        for (idx, (comp, fold)) in rel.components().zip(rel.folded_components()).enumerate() {
+            let parent = path.get(..start.saturating_sub(1)).unwrap_or("");
+            let end = start.saturating_add(comp.len());
+            fold_end = fold_end
+                .saturating_add(usize::from(idx > 0))
+                .saturating_add(fold.len());
+            let Some(listing) = self.listing(parent)? else {
+                return Ok(Spelling {
+                    alias,
+                    exact: Exact::Blocked,
+                });
+            };
+            if alias.is_none() && listing.has_alias(fold, comp) {
+                alias = Some(fold_end);
+            }
+            let exact = match listing.exact.get(comp.as_bytes()) {
+                None => Exact::Absent,
+                Some(_) if end >= path.len() => Exact::Present,
+                Some(BaseEntryKind::Dir) => {
+                    start = end.saturating_add(1);
+                    continue;
+                }
+                Some(BaseEntryKind::Symlink) => Exact::Blocked,
+                Some(BaseEntryKind::File | BaseEntryKind::Special(_)) => Exact::Absent,
+            };
+            return Ok(Spelling { alias, exact });
+        }
+        Ok(Spelling {
+            alias,
+            exact: Exact::Absent,
+        })
+    }
+}
+
+/// Returns the fold-key prefix length ending at the shallowest component of `rel` whose
+/// canonical prefix folds onto a differently spelled baseline entry, if any.
+fn baseline_alias_len(folded: &BTreeMap<String, Vec<&str>>, rel: &RelPath) -> Option<usize> {
+    if folded.is_empty() {
+        return None;
+    }
+    let (path, fold_key) = (rel.as_str(), rel.fold_key());
+    let (mut c_end, mut f_end) = (0usize, 0usize);
+    for (idx, (comp, fold)) in rel.components().zip(rel.folded_components()).enumerate() {
+        let sep = usize::from(idx > 0);
+        c_end = c_end.saturating_add(sep).saturating_add(comp.len());
+        f_end = f_end.saturating_add(sep).saturating_add(fold.len());
+        let (Some(c), Some(f)) = (path.get(..c_end), fold_key.get(..f_end)) else {
+            return None;
+        };
+        if folded
+            .get(f)
+            .is_some_and(|spellings| spellings.iter().any(|b| *b != c))
+        {
+            return Some(f_end);
+        }
+    }
+    None
+}
+
+/// Returns `true` if `fold` itself or any of its proper ancestors is in `aliased`.
+fn fold_or_ancestor_aliased(aliased: &BTreeSet<String>, fold: &str) -> bool {
+    if aliased.is_empty() {
+        return false;
+    }
+    fold.bytes()
+        .enumerate()
+        .filter(|&(_, b)| b == b'/')
+        .any(|(i, _)| fold.get(..i).is_some_and(|p| aliased.contains(p)))
+        || aliased.contains(fold)
+}
+
+/// Three-way / two-way differ for canonicalized archive entries.
+struct Differ<'a> {
+    baseline: Option<&'a BaselineManifest>,
+    /// Baseline fold key -> canonical baseline spellings.
+    baseline_folded: BTreeMap<String, Vec<&'a str>>,
+    /// Spelling-exact host view.
+    host: HostIndex<'a>,
+    /// Fold keys of archive entries aliasing a differently spelled baseline or host entry;
+    /// baseline entries at (or beneath) these folds are never pruned. Bounded by the
+    /// member count (`max_scan_entries`).
+    aliased: BTreeSet<String>,
+    limits: &'a Limits,
+}
+
+impl<'a> Differ<'a> {
+    fn new(
+        base: &'a dyn BaseSnapshot,
+        baseline: Option<&'a BaselineManifest>,
+        limits: &'a Limits,
+    ) -> Self {
+        let mut baseline_folded: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+        if let Some(b) = baseline {
+            for key in b.entries.keys() {
+                baseline_folded
+                    .entry(crate::path::normalize::fold_path(key))
+                    .or_default()
+                    .push(key.as_str());
+            }
+        }
+        Self {
+            baseline,
+            baseline_folded,
+            host: HostIndex::new(base, limits),
+            aliased: BTreeSet::new(),
+            limits,
+        }
+    }
+
+    /// Records the shallowest aliased fold-key prefix of `rel` (if any) and returns whether
+    /// `rel` aliases a differently spelled entry.
+    fn record_alias(&mut self, rel: &RelPath, len: Option<usize>) -> bool {
+        let Some(len) = len else {
+            return false;
+        };
+        if let Some(prefix) = rel.fold_key().get(..len) {
+            self.aliased.insert(prefix.to_owned());
+        }
+        true
+    }
+
+    /// Detects whether `rel` (or one of its implicit ancestors) aliases a differently spelled
+    /// baseline or host entry (case folding, NFC/NFD), records the shallowest aliased fold-key
+    /// prefix, and resolves the byte-exact host state.
+    fn detect_spelling_alias(&mut self, rel: &RelPath) -> Result<(bool, Exact), GateError> {
+        let spelling = self.host.resolve(rel)?;
+        let len = match (
+            spelling.alias,
+            baseline_alias_len(&self.baseline_folded, rel),
+        ) {
+            (Some(h), Some(b)) => Some(h.min(b)),
+            (h, b) => h.or(b),
+        };
+        Ok((self.record_alias(rel, len), spelling.exact))
+    }
+
+    /// Bookkeeping for an archive entry skipped because it lies in (or is) an excluded
+    /// directory.
+    ///
+    /// A baseline entry whose fold key matches a differently spelled prefix of `rel` (e.g. an
+    /// in-scope regular file `Target` shadowed by an excluded `target/` directory) is recorded
+    /// as aliased **before** the skip, so it is never pruned into a silent delete-only plan.
+    /// Same-spelling prefixes are already covered by `record_present`. No host probe is needed
+    /// because pruning only ever considers baseline entries.
+    fn mark_excluded_alias(&mut self, rel: &RelPath) {
+        let len = baseline_alias_len(&self.baseline_folded, rel);
+        self.record_alias(rel, len);
+    }
+
+    /// Observes the host entry at the byte-exact spelling `rel`.
+    fn host_state(&self, rel: &RelPath, exact: Exact) -> Result<HostState, GateError> {
+        match exact {
+            Exact::Absent => return Ok(HostState::Absent),
+            Exact::Blocked => return Ok(HostState::Unknown),
+            Exact::Present => {}
+        }
+        let base = self.host.base;
+        let meta = match base.lstat(rel) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return Ok(HostState::Absent),
+            Err(GateError::SymlinkTraversal(_)) => return Ok(HostState::Unknown),
+            Err(err) => return Err(err),
+        };
+        match meta.kind {
+            BaseEntryKind::Dir => Ok(HostState::Dir),
+            BaseEntryKind::File => match base.read_file_nofollow(rel, self.limits.max_file_bytes) {
+                Ok(Some(file)) => Ok(HostState::File {
+                    sha256: file.sha256,
+                    mode: file.meta.mode,
+                }),
+                Ok(None) => Ok(HostState::Absent),
+                Err(GateError::SymlinkTraversal(_)) => Ok(HostState::Unknown),
+                Err(err) => Err(err),
             },
-            None => DeltaOp::UpsertFile {
-                rel_path,
+            BaseEntryKind::Symlink => match base.read_link(rel) {
+                Ok(Some(target)) => Ok(HostState::Symlink(target)),
+                Ok(None) => Ok(HostState::Absent),
+                Err(GateError::SymlinkTraversal(_)) => Ok(HostState::Unknown),
+                Err(err) => Err(err),
+            },
+            BaseEntryKind::Special(kind) => {
+                Err(crate::fs_safe::special_node_error(rel.as_str(), kind))
+            }
+        }
+    }
+
+    /// Applies the three-way (`baseline == Some`) or two-way rules to one archive entry.
+    ///
+    /// `B == S` (byte-exact spelling) is a no-op; `H == S` is a no-op only for paths that do
+    /// not alias a differently spelled baseline or host entry. Entries with SUID/SGID/sticky
+    /// bits are never suppressed and are always emitted as full `UpsertFile` operations.
+    fn build_op(&mut self, rel: &RelPath, entry: Entry) -> Result<Option<DeltaOp>, GateError> {
+        let entry_plain = match &entry {
+            Entry::File { mode, .. } => is_plain_mode(*mode),
+            Entry::Dir | Entry::Symlink { .. } => true,
+        };
+        let (expected, mode_only_from) = if let Some(manifest) = self.baseline {
+            let b = manifest.entries.get(rel.as_str());
+            if b.is_some_and(|b| baseline_matches(&entry, b)) {
+                let len = baseline_alias_len(&self.baseline_folded, rel);
+                self.record_alias(rel, len);
+                return Ok(None);
+            }
+            let (alias, exact) = self.detect_spelling_alias(rel)?;
+            if !alias && host_matches(&entry, &self.host_state(rel, exact)?) {
+                return Ok(None);
+            }
+            let mode_only = match (b, &entry) {
+                (Some(BaselineEntry::File { mode, sha256 }), Entry::File { sha256: s, .. })
+                    if entry_plain && sha256 == s =>
+                {
+                    Some(*mode)
+                }
+                _ => None,
+            };
+            (
+                b.map_or(BaseExpectation::MustNotExist, BaselineEntry::to_expectation),
+                mode_only,
+            )
+        } else {
+            let (alias, exact) = self.detect_spelling_alias(rel)?;
+            let host = self.host_state(rel, exact)?;
+            if !alias && host_matches(&entry, &host) {
+                return Ok(None);
+            }
+            let mode_only = match (&host, &entry) {
+                (HostState::File { sha256, mode }, Entry::File { sha256: s, .. })
+                    if entry_plain && sha256 == s =>
+                {
+                    Some(*mode)
+                }
+                _ => None,
+            };
+            (host.expectation(), mode_only)
+        };
+
+        let rel_path = RawPath::from_str_bytes(rel.as_str());
+        Ok(Some(match entry {
+            Entry::File {
                 mode,
-                content: ContentSource::InMemory(content),
+                content,
                 sha256,
-                expected,
-                inode: None,
+            } => match mode_only_from {
+                Some(old_mode) => DeltaOp::ModeChange {
+                    rel_path,
+                    old_mode,
+                    new_mode: mode,
+                    expected,
+                },
+                None => DeltaOp::UpsertFile {
+                    rel_path,
+                    mode,
+                    content: ContentSource::InMemory(content),
+                    sha256,
+                    expected,
+                    inode: None,
+                },
             },
-        },
-        Entry::Dir => DeltaOp::CreateDir { rel_path, expected },
-        Entry::Symlink { target } => DeltaOp::Symlink {
-            rel_path,
-            target,
-            expected,
-        },
-    }))
+            Entry::Dir => DeltaOp::CreateDir { rel_path, expected },
+            Entry::Symlink { target } => DeltaOp::Symlink {
+                rel_path,
+                target,
+                expected,
+            },
+        }))
+    }
 }
 
 // ----- bounded block reader ----------------------------------------------------------------
@@ -625,7 +967,13 @@ fn parse_numeric(field: &[u8], what: &str) -> Result<u64, GateError> {
     Ok(value)
 }
 
-/// Parses a space-prefixed, NUL/space-terminated ASCII octal field.
+/// Parses a strictly terminated ASCII octal field.
+///
+/// Accepted shape: optional leading spaces, at least one octal digit, then either the end of
+/// the field (digits fill it completely) or a terminator region that starts with a NUL or
+/// space and consists solely of NUL/space bytes (e.g. GNU's `"%06o\0 "` checksum). Non-octal
+/// characters, digits or garbage after the first terminator (`"644\0x"`, `"644 7"`), and empty
+/// fields are rejected.
 fn parse_octal(field: &[u8], what: &str) -> Result<u64, GateError> {
     let start = field.iter().take_while(|&&b| b == b' ').count();
     let digits = field[start..]
@@ -638,10 +986,17 @@ fn parse_octal(field: &[u8], what: &str) -> Result<u64, GateError> {
         )));
     }
     let end = start + digits;
-    if !field[end..].iter().all(|&b| b == 0 || b == b' ') {
-        return Err(GateError::TarFormat(format!(
-            "invalid octal digits in numeric field '{what}'"
-        )));
+    if let Some((&terminator, rest)) = field[end..].split_first() {
+        if terminator != 0 && terminator != b' ' {
+            return Err(GateError::TarFormat(format!(
+                "invalid octal digits in numeric field '{what}'"
+            )));
+        }
+        if !rest.iter().all(|&b| b == 0 || b == b' ') {
+            return Err(GateError::TarFormat(format!(
+                "trailing garbage after octal terminator in numeric field '{what}'"
+            )));
+        }
     }
     let mut value: u64 = 0;
     for &b in &field[start..end] {
@@ -791,6 +1146,8 @@ struct TarReader<'a, R> {
     stream: BlockReader<R>,
     limits: &'a Limits,
     pending: Pending,
+    /// Number of target member headers seen so far (root `.` and excluded members included).
+    members: usize,
 }
 
 impl<'a, R: Read> TarReader<'a, R> {
@@ -803,6 +1160,7 @@ impl<'a, R: Read> TarReader<'a, R> {
             },
             limits,
             pending: Pending::default(),
+            members: 0,
         }
     }
 
@@ -879,6 +1237,17 @@ impl<'a, R: Read> TarReader<'a, R> {
                 }
                 self.finish_eof()?;
                 return Ok(None);
+            }
+            // Cap every target member header (including the root `.` entry and members later
+            // skipped by scope or `--worktree`) before parsing names or reading payloads, so
+            // per-member bookkeeping can never be amplified beyond `max_scan_entries`.
+            if matches!(block[156], b'0' | 0 | b'5' | b'2') {
+                self.members = self.members.saturating_add(1);
+                Limits::check(
+                    LimitKind::ScanEntries,
+                    self.members as u64,
+                    self.limits.max_scan_entries as u64,
+                )?;
             }
             let header = parse_header(&block)?;
             match header.typeflag {
@@ -2263,5 +2632,367 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
+    }
+
+    // ----- case-alias, scan-cap & SUID regressions ------------------------------------------
+
+    /// Mock host node: `Some((bytes, mode))` for files, `None` for directories.
+    type MockNode = Option<(Vec<u8>, u32)>;
+    /// Mock host item: on-disk spelling and borrowed node.
+    type MockItem<'a> = (&'a str, Option<(&'a [u8], u32)>);
+
+    /// In-memory host simulating a case- and normalization-insensitive filesystem (APFS):
+    /// lookups match by fold key, while `list_dir` reports the stored on-disk spelling.
+    struct CaseInsensitiveHost {
+        /// Fold key -> (on-disk spelling, node).
+        entries: BTreeMap<String, (String, MockNode)>,
+    }
+
+    impl CaseInsensitiveHost {
+        fn new(items: &[MockItem<'_>]) -> Self {
+            let entries = items
+                .iter()
+                .map(|(path, node)| {
+                    (
+                        crate::path::normalize::fold_path(path),
+                        ((*path).to_owned(), node.map(|(b, m)| (b.to_vec(), m))),
+                    )
+                })
+                .collect();
+            Self { entries }
+        }
+
+        fn meta(node: Option<&(Vec<u8>, u32)>) -> crate::types::BaseMeta {
+            crate::types::BaseMeta {
+                kind: if node.is_some() {
+                    BaseEntryKind::File
+                } else {
+                    BaseEntryKind::Dir
+                },
+                mode: node.map_or(0o755, |(_, m)| *m),
+                len: node.map_or(0, |(b, _)| b.len() as u64),
+                dev: 9,
+                ino: 42,
+                nlink: 1,
+            }
+        }
+    }
+
+    impl BaseSnapshot for CaseInsensitiveHost {
+        fn lstat(&self, rel: &RelPath) -> Result<Option<crate::types::BaseMeta>, GateError> {
+            Ok(self
+                .entries
+                .get(rel.fold_key())
+                .map(|(_, node)| Self::meta(node.as_ref())))
+        }
+        fn read_file_nofollow(
+            &self,
+            rel: &RelPath,
+            _max: u64,
+        ) -> Result<Option<crate::types::BaseFile>, GateError> {
+            Ok(match self.entries.get(rel.fold_key()) {
+                Some((_, Some(node))) => Some(crate::types::BaseFile {
+                    meta: Self::meta(Some(node)),
+                    bytes: node.0.clone(),
+                    sha256: sha256_bytes(&node.0),
+                }),
+                _ => None,
+            })
+        }
+        fn read_link(&self, _rel: &RelPath) -> Result<Option<Vec<u8>>, GateError> {
+            Ok(None)
+        }
+        fn list_dir(&self, dir: &DirTarget) -> Result<Vec<DirEntryMeta>, GateError> {
+            let parent_fold = match dir {
+                DirTarget::Root => String::new(),
+                DirTarget::Subdir(p) => p.fold_key().to_owned(),
+            };
+            let mut out: Vec<DirEntryMeta> = self
+                .entries
+                .iter()
+                .filter_map(|(fold, (spelling, node))| {
+                    let (fparent, _) = fold.rsplit_once('/').unwrap_or(("", fold));
+                    if fparent != parent_fold {
+                        return None;
+                    }
+                    let name = spelling
+                        .rsplit_once('/')
+                        .map_or(spelling.as_str(), |(_, n)| n);
+                    Some(DirEntryMeta {
+                        name: RawPath::from_str_bytes(name),
+                        fold_name: Some(crate::path::normalize::fold_component(name)),
+                        kind: Self::meta(node.as_ref()).kind,
+                    })
+                })
+                .collect();
+            out.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+            Ok(out)
+        }
+    }
+
+    fn manifest(entries: &[(&str, BaselineEntry)]) -> BaselineManifest {
+        BaselineManifest {
+            schema_version: 1,
+            complete: true,
+            scope: TransferScope::default(),
+            entries: entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        }
+    }
+
+    fn file_entry(bytes: &[u8]) -> BaselineEntry {
+        BaselineEntry::File {
+            mode: 0o644,
+            sha256: sha256_bytes(bytes),
+        }
+    }
+
+    fn assert_case_collision(cs: &ChangeSet, host: &dyn BaseSnapshot) {
+        let report = crate::engine::evaluate(cs, host, &Policy::default());
+        assert_eq!(report.verdict, Verdict::Error, "{:?}", rule_ids(&report));
+        assert!(
+            rule_ids(&report).contains("PS-VTREE-CASE-COLLISION"),
+            "{:?}",
+            rule_ids(&report)
+        );
+        assert!(report.plan().is_none());
+    }
+
+    #[test]
+    fn a1_c2_case_or_normalization_alias_never_becomes_delete_only_plan() {
+        let body: &[u8] = b"hello\n";
+        for (host_name, archive_name) in [
+            ("Readme.txt", "README.txt"),
+            ("caf\u{e9}.txt", "cafe\u{301}.txt"),
+        ] {
+            let host = CaseInsensitiveHost::new(&[(host_name, Some((body, 0o644)))]);
+            let a_rel = RelPath::parse_str(archive_name, &Limits::default()).unwrap();
+            assert!(host.lstat(&a_rel).unwrap().is_some(), "mock is insensitive");
+            let b = manifest(&[(host_name, file_entry(body))]);
+            let bytes = Tb::default()
+                .dir("./")
+                .file(&format!("./{archive_name}"), body, 0o644)
+                .eof();
+            for prune_missing_as_deletes in [true, false] {
+                let opts = TarDeltaOptions {
+                    scope: b.scope.clone(),
+                    prune_missing_as_deletes,
+                };
+                let cs =
+                    from_tar_archive(bytes.as_slice(), &host, Some(&b), &opts, &Limits::default())
+                        .unwrap();
+                assert_eq!(
+                    summary(&cs),
+                    vec![(OpKind::UpsertFile, archive_name.to_owned())],
+                    "no prune of {host_name}"
+                );
+                match &cs.ops[0] {
+                    DeltaOp::UpsertFile { expected, .. } => {
+                        assert_eq!(*expected, BaseExpectation::MustNotExist);
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert_case_collision(&cs, &host);
+            }
+            // Two-way: the insensitive `lstat` hit is never mistaken for `H == S`.
+            let cs = from_tar_archive(
+                bytes.as_slice(),
+                &host,
+                None,
+                &TarDeltaOptions::default(),
+                &Limits::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                summary(&cs),
+                vec![(OpKind::UpsertFile, archive_name.to_owned())]
+            );
+            assert_case_collision(&cs, &host);
+        }
+    }
+
+    #[test]
+    fn a1_c2_implicit_aliased_parent_never_prunes_subtree() {
+        // Archive omits the directory member; only the implicit parent spelling differs.
+        let host = CaseInsensitiveHost::new(&[
+            ("Docs", None),
+            ("Docs/a.txt", Some((b"a\n", 0o644))),
+            ("Docs/old.txt", Some((b"old\n", 0o644))),
+        ]);
+        let b = manifest(&[
+            ("Docs", BaselineEntry::Dir),
+            ("Docs/a.txt", file_entry(b"a\n")),
+            ("Docs/old.txt", file_entry(b"old\n")),
+        ]);
+        let bytes = Tb::default().file("docs/a.txt", b"a\n", 0o644).eof();
+        let opts = TarDeltaOptions {
+            scope: b.scope.clone(),
+            prune_missing_as_deletes: true,
+        };
+        let cs =
+            from_tar_archive(bytes.as_slice(), &host, Some(&b), &opts, &Limits::default()).unwrap();
+        assert_eq!(
+            summary(&cs),
+            vec![(OpKind::UpsertFile, "docs/a.txt".to_owned())]
+        );
+        assert_case_collision(&cs, &host);
+    }
+
+    #[test]
+    fn a1_m1_member_headers_are_capped_by_max_scan_entries() {
+        let limits = Limits {
+            max_scan_entries: 4,
+            ..Limits::default()
+        };
+        // Root `.` + four scope-excluded zero-byte members = five member headers.
+        let mut tb = Tb::default();
+        tb.dir("./");
+        for name in ["a", "b", "c", "d"] {
+            tb.file(&format!("./node_modules/{name}"), b"", 0o644);
+        }
+        let over = tb.eof();
+        match run_with(&over, &limits) {
+            Err(GateError::LimitExceeded {
+                kind: LimitKind::ScanEntries,
+                limit: 4,
+                observed: 5,
+            }) => {}
+            other => panic!("expected ScanEntries limit, got {other:?}"),
+        }
+        // Exactly at the limit (root + three excluded members) is accepted with no ops.
+        let mut tb = Tb::default();
+        tb.dir("./");
+        for name in ["a", "b", "c"] {
+            tb.file(&format!("./node_modules/{name}"), b"", 0o644);
+        }
+        let cs = run_with(&tb.eof(), &limits).unwrap();
+        assert!(cs.ops.is_empty(), "{:?}", summary(&cs));
+        assert_eq!(cs.scan_entries_observed, 4);
+
+        // The cap also fires before any payload of the excess member is read.
+        let limits = Limits {
+            max_scan_entries: 1,
+            ..Limits::default()
+        };
+        let mut bytes = Tb::default().file("a", b"", 0o644).buf.clone();
+        bytes.extend_from_slice(&header(Fmt::Gnu, b"b", b'0', 4096, 0o644));
+        assert_eq!(
+            limit_kind(run_with(&bytes, &limits)),
+            LimitKind::ScanEntries
+        );
+    }
+
+    #[test]
+    fn a1_m1_prune_presence_tracks_only_baseline_entries() {
+        let host = host_tree();
+        let manifest = capture(&host, TransferScope::default());
+        let snap = HostFsSnapshot::open(host.path(), Limits::default()).unwrap();
+        let mut present: BTreeSet<&str> = BTreeSet::new();
+        let deep = format!("olddir/sub/{}/x.txt", ["n"; 20].join("/"));
+        record_present(&manifest, &deep, &mut present);
+        record_present(&manifest, "keep.txt", &mut present);
+        record_present(&manifest, "not/in/baseline.txt", &mut present);
+        assert_eq!(
+            present.into_iter().collect::<Vec<_>>(),
+            vec!["keep.txt", "olddir", "olddir/sub"]
+        );
+        // Without pruning, deep archive paths never touch presence bookkeeping at all and the
+        // delta is unaffected.
+        let bytes = Tb::default().file(&deep, b"x", 0o644).eof();
+        let cs = from_tar_archive(
+            bytes.as_slice(),
+            &snap,
+            Some(&manifest),
+            &TarDeltaOptions::default(),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            summary(&cs),
+            vec![(OpKind::UpsertFile, deep.clone())],
+            "implicit parents are not emitted"
+        );
+    }
+
+    #[test]
+    fn a1_n2_special_mode_bits_are_never_suppressed_as_unchanged() {
+        let host = tempfile::TempDir::new().unwrap();
+        std::fs::write(host.path().join("tool"), b"same").unwrap();
+        std::fs::set_permissions(
+            host.path().join("tool"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let manifest = capture(&host, TransferScope::default());
+        let snap = HostFsSnapshot::open(host.path(), Limits::default()).unwrap();
+        for mode in [0o4644, 0o2644, 0o1644] {
+            let bytes = Tb::default().file("tool", b"same", mode).eof();
+            for baseline in [Some(&manifest), None] {
+                let cs = from_tar_archive(
+                    bytes.as_slice(),
+                    &snap,
+                    baseline,
+                    &TarDeltaOptions::default(),
+                    &Limits::default(),
+                )
+                .unwrap();
+                match &cs.ops[..] {
+                    [
+                        DeltaOp::UpsertFile {
+                            mode: m, expected, ..
+                        },
+                    ] => {
+                        assert_eq!(*m, mode);
+                        assert_eq!(
+                            *expected,
+                            BaseExpectation::must_match_file(sha256_bytes(b"same"), 0o644)
+                        );
+                    }
+                    other => panic!("{mode:o}: {other:?}"),
+                }
+                let report = crate::engine::evaluate(&cs, &snap, &Policy::default());
+                assert_eq!(
+                    report.verdict,
+                    Verdict::Quarantine,
+                    "{:?}",
+                    rule_ids(&report)
+                );
+                assert!(rule_ids(&report).contains("PS-TIER1-SPECIAL-MODE"));
+            }
+        }
+    }
+
+    #[test]
+    fn a1_n2_octal_fields_require_clean_termination() {
+        // Accepted: NUL/space terminators, GNU checksum layout, digits filling the field.
+        assert_eq!(parse_octal(b"0000644\0", "mode").unwrap(), 0o644);
+        assert_eq!(parse_octal(b"000644\0 ", "chksum").unwrap(), 0o644);
+        assert_eq!(parse_octal(b"0000644 ", "mode").unwrap(), 0o644);
+        assert_eq!(parse_octal(b"   644\0\0", "mode").unwrap(), 0o644);
+        assert_eq!(parse_octal(b"77777777", "mode").unwrap(), 0o7777_7777);
+        // Rejected: garbage or digits after the terminator, non-octal tails, interior NUL.
+        for bad in [
+            &b"644\0abc\0"[..],
+            b"644\0\x01\0\0\0",
+            b"644 7\0\0\0",
+            b"644\0 7\0\0",
+            b"0000644x",
+            b"644-\0\0\0\0",
+            b"\x00644\0\0\0\0",
+            b"        ",
+        ] {
+            assert!(
+                parse_octal(bad, "mode").is_err(),
+                "{}",
+                escape_raw_bytes(bad)
+            );
+        }
+        // A header carrying interior garbage in its mode field is rejected end to end.
+        let mut h = header(Fmt::Gnu, b"a.txt", b'0', 0, 0o644);
+        h[100..108].copy_from_slice(b"644\0zz\0\0");
+        set_checksum(&mut h);
+        assert!(tar_err(run(&Tb::default().raw(h, b"").eof())).contains("mode"));
     }
 }

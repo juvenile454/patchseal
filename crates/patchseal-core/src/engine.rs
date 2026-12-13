@@ -239,6 +239,8 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
             &[],
             &[],
             &[],
+            &[],
+            &[],
         );
         return Report::new_sealed(
             Verdict::Error,
@@ -261,7 +263,7 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
         validated_ops,
         expanded_replace_dirs,
         implicit_created_dirs,
-        replace_dir_target_was_dir,
+        ancestor_capped,
     } = simulate(changeset, base, policy);
     let op_count = changeset.ops.len();
     let mut op_findings: Vec<Vec<Finding>> = (0..op_count).map(|_| Vec::new()).collect();
@@ -347,7 +349,34 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
             in_delta_manifests.insert(vop.rel_path.as_str().to_owned(), image.bytes.to_vec());
         }
     }
-    let host_refs = HostRefIndex::build(&host_ref_paths, &in_delta_manifests, base, limits);
+    let host_refs = if ancestor_capped {
+        HostRefIndex::default()
+    } else {
+        HostRefIndex::build(&host_ref_paths, &in_delta_manifests, base, limits)
+    };
+    if host_refs.manifest_scan_capped {
+        // An incomplete host-reference index could hide a lifecycle or build-script target.
+        global_findings.push(structural(
+            RULE_LIM_SCAN_ENTRIES,
+            String::new(),
+            format!(
+                "host manifest candidates exceed the inspection budget ({}); \
+                 host-reference index incomplete, plan withheld",
+                crate::analyzers::manifest_candidate_cap(limits)
+            ),
+        ));
+    }
+    if host_refs.manifest_path_unrepresentable {
+        // If `package.json` or `Cargo.toml` cannot be represented under active path limits,
+        // its presence, absence, or directory state cannot be inspected or sealed.
+        global_findings.push(structural(
+            RULE_LIM_SCAN_ENTRIES,
+            String::new(),
+            "a required host manifest candidate path ('package.json' or 'Cargo.toml') cannot be \
+             represented under active path limits; host-reference index incomplete, plan withheld"
+                .to_owned(),
+        ));
+    }
 
     let delta_fold_keys: BTreeSet<String> = validated_ops
         .iter()
@@ -362,13 +391,20 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
             last_write.insert(vop.rel_path.fold_key().to_owned(), idx);
         }
     }
-    let bare_roots = detect_bare_roots(
-        &validated_paths,
-        &delta_fold_keys,
-        base,
-        limits,
-        &mut global_findings,
-    );
+    let bare_roots = if ancestor_capped
+        || host_refs.manifest_scan_capped
+        || host_refs.manifest_path_unrepresentable
+    {
+        BTreeSet::new()
+    } else {
+        detect_bare_roots(
+            &validated_paths,
+            &delta_fold_keys,
+            base,
+            limits,
+            &mut global_findings,
+        )
+    };
 
     // ----- Step 4: cumulative per-operation evaluation ---------------------------------------
     let ctx = Ctx {
@@ -386,6 +422,21 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
         let image = post_images.get(idx).and_then(Option::as_ref);
         if let Some(vop) = vop {
             evaluate_validated(&ctx, idx, op, vop, image, &mut findings);
+        }
+        // Implicitly created parent directories are materialized as `CreateDir` actions owned
+        // by this operation, so they are classified against policy like an explicit
+        // `CreateDir` before the operation verdict is aggregated.
+        if let Some(dirs) = implicit_created_dirs.get(&idx) {
+            for dir in dirs {
+                for finding in classify_operation(dir, OpKind::CreateDir, None, None, policy) {
+                    let duplicate = findings
+                        .iter()
+                        .any(|f| f.rule_id == finding.rule_id && f.rel_path == finding.rel_path);
+                    if !duplicate {
+                        findings.push(finding);
+                    }
+                }
+            }
         }
         operations.push(build_decision(
             idx,
@@ -458,7 +509,6 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
             &validated_ops,
             &expanded_replace_dirs,
             &implicit_created_dirs,
-            &replace_dir_target_was_dir,
             &operations,
         )
     };
@@ -467,9 +517,17 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
         &changeset.scope,
         &policy_sha256,
         &host_refs.manifests,
+        &host_refs.checked_absent_manifests,
+        &host_refs.checked_dir_manifests,
         &operations,
         &actions,
     );
+    let HostRefIndex {
+        manifests: host_ref_manifests,
+        checked_absent_manifests,
+        checked_dir_manifests,
+        ..
+    } = host_refs;
     let plan = (overall_verdict != Verdict::Error).then(|| {
         let policy_approved_ops: Vec<[u8; 32]> =
             policy.approved_pins.iter().map(|p| p.op_digest).collect();
@@ -490,6 +548,14 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
             changeset.sync_mode,
             changeset.scope.clone(),
             policy_sha256,
+            policy.limits.clone(),
+            base.root_identity(),
+            host_ref_manifests.clone(),
+            checked_absent_manifests,
+            checked_dir_manifests,
+            policy.active_policy_rel_path.clone(),
+            policy.policy_file_sha256,
+            policy.external_policy_path.clone(),
             policy_approved_ops,
             op_summaries,
             actions,
@@ -502,7 +568,7 @@ pub fn evaluate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
         changeset.scope.clone(),
         policy_sha256,
         plan_sha256,
-        host_refs.manifests,
+        host_ref_manifests,
         operations,
         report_findings,
         findings_truncated,
@@ -640,6 +706,7 @@ fn detect_bare_roots(
     limits: &Limits,
     global_findings: &mut Vec<Finding>,
 ) -> BTreeSet<String> {
+    let dir_cap = (crate::analyzers::manifest_candidate_cap(limits) / 2).max(1);
     let mut dirs: BTreeMap<String, DirTarget> = BTreeMap::new();
     dirs.insert(String::new(), DirTarget::Root);
     for path in validated_paths {
@@ -647,6 +714,17 @@ fn detect_bare_roots(
         while let Some(p) = cur {
             if dirs.contains_key(p.fold_key()) {
                 break;
+            }
+            if dirs.len() >= dir_cap {
+                global_findings.push(structural(
+                    RULE_LIM_SCAN_ENTRIES,
+                    String::new(),
+                    format!(
+                        "ancestor directories for bare-repo detection exceed budget ({dir_cap}); \
+                         plan withheld"
+                    ),
+                ));
+                return BTreeSet::new();
             }
             cur = p.parent();
             dirs.insert(p.fold_key().to_owned(), DirTarget::Subdir(p));
@@ -878,8 +956,9 @@ fn evaluate_validated(
         OpKind::UpsertFile | OpKind::Delete | OpKind::ModeChange | OpKind::Rename
     ) {
         let pre_file = if host_pre_meta.is_some() && (analyzer_relevant(rel) || run_build_rs) {
+            let manifest_limit = limits.max_file_bytes.min(limits.max_manifest_bytes as u64);
             ctx.base
-                .read_file_nofollow(rel, limits.max_manifest_bytes as u64)
+                .read_file_nofollow(rel, manifest_limit)
                 .ok()
                 .flatten()
         } else {
@@ -1192,7 +1271,6 @@ fn build_actions(
     validated_ops: &[Option<ValidatedOp>],
     expanded: &BTreeMap<usize, Vec<ExpandedDelete>>,
     implicit_dirs: &BTreeMap<usize, Vec<RelPath>>,
-    replace_was_dir: &BTreeMap<usize, bool>,
     operations: &[OpDecision],
 ) -> Vec<PlannedAction> {
     let mut actions: Vec<PlannedAction> = Vec::new();
@@ -1220,11 +1298,17 @@ fn build_actions(
                     kinds.push(action);
                 }
             }
-            DeltaOp::ReplaceDir { .. } => {
+            DeltaOp::ReplaceDir { expected, .. } => {
+                // `vtree` has verified `expected` against the virtual pre-state (a mismatch is a
+                // non-approvable error, so no plan is built); the planned actions therefore
+                // derive their expectations from the declared precondition.
+                let replaces_entry = matches!(
+                    expected,
+                    BaseExpectation::MustMatchFile { .. }
+                        | BaseExpectation::MustMatchSymlink { .. }
+                );
                 let children = expanded.get(&idx).map(Vec::as_slice).unwrap_or_default();
-                let mut target_deleted = false;
                 for child in children {
-                    target_deleted |= child.rel_path == rel;
                     let child_kind = if child.is_symlink {
                         BaseEntryKind::Symlink
                     } else if child.is_dir {
@@ -1232,24 +1316,39 @@ fn build_actions(
                     } else {
                         BaseEntryKind::File
                     };
+                    // The self-delete of a replaced file/symlink carries exactly the declared
+                    // expectation (bound into `op_digest`).
+                    let child_expected = if replaces_entry && child.rel_path == rel {
+                        match expected {
+                            BaseExpectation::MustMatchFile { sha256, mode } => {
+                                BaseExpectation::must_match_file(*sha256, *mode)
+                            }
+                            other => other.clone(),
+                        }
+                    } else {
+                        child.expected.clone()
+                    };
                     if let Some(action) =
-                        delete_action(child.rel_path.clone(), child.expected.clone(), child_kind)
+                        delete_action(child.rel_path.clone(), child_expected, child_kind)
                     {
                         kinds.push(action);
                     }
                 }
-                // Decided from the virtual pre-state (not a live host lstat): a target deleted
-                // or replaced earlier in the delta, or replaced from a file/symlink, must not
-                // exist when its directory is (re)created.
-                let was_dir = replace_was_dir.get(&idx).copied().unwrap_or(false);
-                let expected = if was_dir && !target_deleted {
-                    BaseExpectation::MustBeDir
-                } else {
+                let dir_expected = match expected {
+                    // Verified directory: its children were expanded; the directory itself is
+                    // kept (verify-only).
+                    BaseExpectation::MustBeDir => BaseExpectation::MustBeDir,
+                    // Stateless evaluation over an absent target only; `ApplyRoot` rejects
+                    // `Unchecked` fail-closed.
+                    BaseExpectation::Unchecked => BaseExpectation::Unchecked,
+                    // Verified absent, or replaced file/symlink deleted above.
                     BaseExpectation::MustNotExist
+                    | BaseExpectation::MustMatchFile { .. }
+                    | BaseExpectation::MustMatchSymlink { .. } => BaseExpectation::MustNotExist,
                 };
                 kinds.push(PlannedActionKind::CreateDir {
                     rel_path: rel,
-                    expected,
+                    expected: dir_expected,
                 });
             }
             DeltaOp::CreateDir { expected, .. } => kinds.push(PlannedActionKind::CreateDir {
@@ -2212,7 +2311,7 @@ mod tests {
         ));
     }
 
-    // ----- F2 fixes ---------------------------------------------------------------------------
+    // ----- regression tests -------------------------------------------------------------------
 
     fn finding_for<'r>(report: &'r Report, idx: usize, rule: &str) -> Option<&'r Finding> {
         report.operations[idx]
@@ -2651,5 +2750,266 @@ mod tests {
                 .iter()
                 .any(|f| f.rule_id == RULE_BASE_IO && f.rel_path == "sub")
         );
+    }
+
+    fn replace_dir(path: &str, expected: BaseExpectation) -> DeltaOp {
+        DeltaOp::ReplaceDir {
+            rel_path: RawPath::from(path),
+            expected,
+        }
+    }
+
+    fn assert_replace_precondition_error(report: &Report) {
+        assert_eq!(report.verdict, Verdict::Error, "{:?}", rules(report));
+        assert!(report.plan().is_none());
+        assert!(!report.operations[0].approvable);
+        let f = finding_for(report, 0, crate::vtree::RULE_REPLACE_PRECONDITION)
+            .expect("precondition finding");
+        assert_eq!(f.tier, Tier::StructuralError);
+        assert_eq!(f.severity, Severity::Error);
+        assert!(!f.approvable);
+    }
+
+    #[test]
+    fn replace_dir_must_not_exist_on_existing_host_dir_is_error() {
+        let host = Host::new().file("pkg/a.txt", b"a", 0o644);
+        let report = run(
+            &host,
+            vec![replace_dir("pkg", BaseExpectation::MustNotExist)],
+        );
+        assert_replace_precondition_error(&report);
+    }
+
+    #[test]
+    fn replace_dir_must_be_dir_on_missing_dir_is_error() {
+        let report = run(
+            &Host::new(),
+            vec![replace_dir("missing", BaseExpectation::MustBeDir)],
+        );
+        assert_replace_precondition_error(&report);
+        // A host file is not a directory either.
+        let host = Host::new().file("cfg", b"c", 0o644);
+        let report = run(&host, vec![replace_dir("cfg", BaseExpectation::MustBeDir)]);
+        assert_replace_precondition_error(&report);
+    }
+
+    #[test]
+    fn replace_dir_unchecked_on_existing_host_dir_is_error() {
+        let host = Host::new().file("pkg/a.txt", b"a", 0o644);
+        let report = run(&host, vec![replace_dir("pkg", BaseExpectation::Unchecked)]);
+        assert_replace_precondition_error(&report);
+
+        // Absent target: stateless evaluation succeeds and the planned `CreateDir` keeps
+        // `Unchecked`, which `ApplyRoot` rejects fail-closed.
+        let report = run(
+            &Host::new(),
+            vec![replace_dir("fresh", BaseExpectation::Unchecked)],
+        );
+        assert_eq!(report.verdict, Verdict::Allow, "{:?}", rules(&report));
+        let plan = report.plan().expect("plan");
+        assert_eq!(plan.actions().len(), 1);
+        assert!(matches!(
+            &plan.actions()[0].kind,
+            PlannedActionKind::CreateDir {
+                expected: BaseExpectation::Unchecked,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn replace_dir_actions_follow_declared_expectation() {
+        // MustNotExist on an absent target: a single creating CreateDir, no deletions.
+        let report = run(
+            &Host::new(),
+            vec![replace_dir("fresh", BaseExpectation::MustNotExist)],
+        );
+        let plan = report.plan().expect("plan");
+        assert_eq!(plan.actions().len(), 1);
+        assert!(matches!(
+            &plan.actions()[0].kind,
+            PlannedActionKind::CreateDir {
+                expected: BaseExpectation::MustNotExist,
+                ..
+            }
+        ));
+
+        // MustMatchFile on a host file: self-delete with the declared expectation, then a
+        // creating CreateDir.
+        let host = Host::new().file("cfg", b"flat", 0o644);
+        let declared = BaseExpectation::must_match_file(sha256_bytes(b"flat"), 0o100_644);
+        let report = run(&host, vec![replace_dir("cfg", declared.clone())]);
+        assert_eq!(report.verdict, Verdict::Allow, "{:?}", rules(&report));
+        let plan = report.plan().expect("plan");
+        let kinds: Vec<&PlannedActionKind> = plan.actions().iter().map(|a| &a.kind).collect();
+        assert_eq!(kinds.len(), 2);
+        assert_eq!(
+            kinds[0],
+            &PlannedActionKind::DeleteFile {
+                rel_path: RelPath::parse_str("cfg", &Limits::default()).unwrap(),
+                expected: declared,
+            }
+        );
+        assert!(matches!(
+            kinds[1],
+            PlannedActionKind::CreateDir {
+                expected: BaseExpectation::MustNotExist,
+                ..
+            }
+        ));
+
+        // MustMatchFile with a stale digest is a non-approvable error.
+        let report = run(&host, vec![replace_dir("cfg", file_exp(b"stale", 0o644))]);
+        assert_replace_precondition_error(&report);
+    }
+
+    #[test]
+    fn checked_absent_manifests_are_sealed_into_plan() {
+        let pre: &[u8] = b"export const x = 1;\n";
+        let post: &[u8] = b"export const x = 2;\n";
+        let ops = || vec![upsert("src/helper.js", post, 0o644, file_exp(pre, 0o644))];
+        let host = Host::new().file("src/helper.js", pre, 0o644);
+        let report = run(&host, ops());
+        assert_eq!(report.verdict, Verdict::Allow, "{:?}", rules(&report));
+        let plan = report.plan().expect("plan");
+        let absent: Vec<&str> = plan
+            .checked_absent_manifests()
+            .iter()
+            .map(RelPath::as_str)
+            .collect();
+        assert_eq!(
+            absent,
+            vec![
+                "Cargo.toml",
+                "package.json",
+                "src/Cargo.toml",
+                "src/package.json"
+            ]
+        );
+        assert!(plan.host_ref_manifests().is_empty());
+
+        // A host package.json appearing changes plan_sha256 (not the op_digest) and is no
+        // longer an absent candidate.
+        let host2 = host.clone().file("package.json", PKG_PRE, 0o644);
+        let report2 = run(&host2, ops());
+        assert_eq!(report2.verdict, Verdict::Allow, "{:?}", rules(&report2));
+        assert_ne!(report.plan_sha256, report2.plan_sha256);
+        assert_eq!(
+            report.operations[0].op_digest,
+            report2.operations[0].op_digest
+        );
+        let plan2 = report2.plan().expect("plan");
+        assert!(
+            !plan2
+                .checked_absent_manifests()
+                .iter()
+                .any(|p| p.as_str() == "package.json")
+        );
+        assert_eq!(plan2.host_ref_manifests().len(), 1);
+    }
+
+    #[test]
+    fn directory_shaped_manifests_and_policy_provenance_are_sealed_into_plan() {
+        let host = Host::new().dir("package.json");
+        let ops = || vec![new_file("scripts/setup.js", b"console.log(1);\n")];
+        let report = run(&host, ops());
+        assert_eq!(report.verdict, Verdict::Allow, "{:?}", rules(&report));
+        let plan = report.plan().expect("plan");
+        let dirs: Vec<&str> = plan
+            .checked_dir_manifests()
+            .iter()
+            .map(RelPath::as_str)
+            .collect();
+        assert_eq!(dirs, vec!["package.json"]);
+        assert!(
+            !plan
+                .checked_absent_manifests()
+                .iter()
+                .any(|p| p.as_str() == "package.json")
+        );
+        assert_eq!(
+            plan.active_policy_rel_path().map(RelPath::as_str),
+            Some(".patchseal.toml")
+        );
+        assert_eq!(plan.policy_file_sha256(), None);
+        assert_eq!(plan.external_policy_path(), None);
+        // The directory-shaped candidate is bound into plan_sha256.
+        let report_absent = run(&Host::new(), ops());
+        assert_ne!(report.plan_sha256, report_absent.plan_sha256);
+    }
+
+    #[test]
+    fn manifest_candidate_cap_fails_closed_without_plan() {
+        let policy = Policy {
+            limits: Limits {
+                max_delta_ops: 2,
+                max_scan_entries: 64,
+                ..Limits::default()
+            },
+            ..Policy::default()
+        };
+        let deep = |prefix: &str| {
+            (0..40)
+                .map(|i| format!("{prefix}{i}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let report = run_with(
+            &Host::new(),
+            vec![
+                new_file(&format!("{}/a.txt", deep("a")), b"a\n"),
+                new_file(&format!("{}/b.txt", deep("b")), b"b\n"),
+            ],
+            &policy,
+        );
+        assert_eq!(report.verdict, Verdict::Error);
+        assert!(report.plan().is_none());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == RULE_LIM_SCAN_ENTRIES && f.verdict == Verdict::Error),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn implicit_parent_dir_is_classified_against_policy() {
+        let mut policy = Policy::default();
+        policy.rules.extra_quarantine = vec!["restricted".to_owned()];
+        let report = run_with(
+            &Host::new(),
+            vec![new_file("restricted/file.txt", b"hello\n")],
+            &policy,
+        );
+        assert_eq!(report.verdict, Verdict::Quarantine, "{:?}", rules(&report));
+        let op = &report.operations[0];
+        assert_eq!(op.verdict, Verdict::Quarantine);
+        assert_eq!(op.tier, Tier::QuarantineHard);
+        assert!(op.approvable);
+        let extra: Vec<&Finding> = op
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "PS-TIER1-EXTRA")
+            .collect();
+        assert_eq!(extra.len(), 1, "{:?}", op_rules(&report, 0));
+        assert_eq!(extra[0].rel_path, "restricted");
+        let plan = report.plan().expect("plan");
+        let create = plan
+            .actions()
+            .iter()
+            .find(|a| a.kind.primary_path().as_str() == "restricted")
+            .expect("synthesized CreateDir");
+        assert!(matches!(create.kind, PlannedActionKind::CreateDir { .. }));
+        assert_eq!(create.verdict, Verdict::Quarantine);
+
+        // Control: the parent already exists on the host, so nothing is created implicitly.
+        let report = run_with(
+            &Host::new().dir("restricted"),
+            vec![new_file("restricted/file.txt", b"hello\n")],
+            &policy,
+        );
+        assert_eq!(report.verdict, Verdict::Allow, "{:?}", rules(&report));
     }
 }

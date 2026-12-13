@@ -25,7 +25,7 @@ use crate::policy::Policy;
 use crate::report::{Finding, Severity, Tier, Verdict};
 use crate::types::{
     BaseEntryKind, BaseExpectation, BaseMeta, BaseSnapshot, ChangeSet, ContentSource, DeltaOp,
-    DirEntryMeta, DirTarget, InodeRef, Limits, RawPath, RelPath,
+    DirEntryMeta, DirTarget, InodeRef, Limits, RawPath, RelPath, normalize_file_mode,
 };
 
 /// Raw path failed canonical validation.
@@ -70,6 +70,9 @@ pub const RULE_INTRA_DELTA_ORDER: &str = "PS-VTREE-INTRA-DELTA-ORDER";
 /// A path beneath an earlier `ReplaceDir` declares an expectation other than `MustNotExist` /
 /// `Unchecked` (the replaced host subtree is removed before any child is created).
 pub const RULE_REPLACE_CHILD_EXPECTATION: &str = "PS-VTREE-REPLACE-CHILD-EXPECTATION";
+/// A `ReplaceDir` whose declared base expectation does not hold for the virtual pre-state of
+/// its target, or an `Unchecked` `ReplaceDir` that would delete existing host entries.
+pub const RULE_REPLACE_PRECONDITION: &str = "PS-VTREE-REPLACE-PRECONDITION";
 
 /// Expanded child deletion generated from a pre-order [`crate::DeltaOp::ReplaceDir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,17 +110,21 @@ pub struct VTreeOutcome {
     /// Expanded child deletions keyed by the owning `ReplaceDir` operation index.
     pub expanded_replace_dirs: BTreeMap<usize, Vec<ExpandedDelete>>,
     /// Missing parent directories implicitly created by each operation (shallowest first);
-    /// the engine materializes them as `CreateDir { MustNotExist }` planned actions.
+    /// the engine classifies them against policy and materializes them as
+    /// `CreateDir { MustNotExist }` planned actions.
     pub(crate) implicit_created_dirs: BTreeMap<usize, Vec<RelPath>>,
-    /// Whether each `ReplaceDir` target was virtually a directory immediately before the op.
-    pub(crate) replace_dir_target_was_dir: BTreeMap<usize, bool>,
+    /// `true` if distinct ancestor directories exceeded the inspection budget during simulation
+    /// (simulation short-circuited and evaluation must fail closed).
+    pub(crate) ancestor_capped: bool,
 }
 
 /// Runs sequential virtual-tree simulation over `changeset` against `base` and `policy`.
 ///
 /// Every operation is validated and replayed in order; structural violations are collected in
 /// [`VTreeOutcome::errors`] (keyed by operation index) without aborting the simulation, so
-/// later operations are still checked against the resulting virtual state.
+/// later operations are still checked against the resulting virtual state. If the cumulative
+/// number of distinct ancestor directories exceeds the inspection budget, simulation aborts
+/// early (`ancestor_capped = true`) to prevent unbounded memory amplification.
 ///
 /// `ReplaceDir` expansion deliberately keeps host subtrees excluded by
 /// [`ChangeSet::scope`] (and never expands a top-level `.git`); such retained directories get
@@ -127,6 +134,10 @@ pub fn simulate(changeset: &ChangeSet, base: &dyn BaseSnapshot, policy: &Policy)
     let mut sim = Sim::new(changeset, base, &policy.limits);
     sim.outcome.validated_ops.reserve(changeset.ops.len());
     for (idx, op) in changeset.ops.iter().enumerate() {
+        if sim.outcome.ancestor_capped {
+            sim.outcome.validated_ops.push(None);
+            continue;
+        }
         let validated = sim.simulate_op(idx, op);
         sim.outcome.validated_ops.push(validated);
     }
@@ -252,6 +263,10 @@ struct Sim<'a> {
     rename_sources: BTreeSet<String>,
     /// Folded targets of earlier `ReplaceDir` operations.
     replace_roots: BTreeSet<String>,
+    /// Distinct non-root ancestor directories inspected during simulation.
+    seen_ancestors: BTreeSet<String>,
+    /// Upper bound on distinct ancestor directories before simulation short-circuits.
+    ancestor_dir_cap: usize,
     scan_entries: usize,
     outcome: VTreeOutcome,
 }
@@ -306,6 +321,8 @@ impl<'a> Sim<'a> {
             created: BTreeSet::new(),
             rename_sources: BTreeSet::new(),
             replace_roots: BTreeSet::new(),
+            seen_ancestors: BTreeSet::new(),
+            ancestor_dir_cap: (crate::analyzers::manifest_candidate_cap(limits) / 2).max(1),
             scan_entries: 0,
             outcome: VTreeOutcome::default(),
         }
@@ -490,6 +507,22 @@ impl<'a> Sim<'a> {
     /// implicit virtual directories. Returns `None` if a finding was recorded.
     fn walk_ancestors(&mut self, idx: usize, path: &RelPath, create: bool) -> Option<Ancestry> {
         for anc in ancestors(path) {
+            if !self.seen_ancestors.contains(anc.fold_key()) {
+                if self.seen_ancestors.len() >= self.ancestor_dir_cap {
+                    self.outcome.ancestor_capped = true;
+                    self.structural(
+                        idx,
+                        RULE_LIMIT_SCAN_ENTRIES,
+                        display(path),
+                        format!(
+                            "distinct ancestor directories exceed inspection budget ({}); simulation aborted",
+                            self.ancestor_dir_cap
+                        ),
+                    );
+                    return None;
+                }
+                self.seen_ancestors.insert(anc.fold_key().to_owned());
+            }
             if !self.check_case_collision(idx, &anc) {
                 return None;
             }
@@ -884,7 +917,7 @@ impl<'a> Sim<'a> {
             }
             DeltaOp::ReplaceDir { rel_path, expected } => {
                 let path = self.parse_path(idx, rel_path)?;
-                self.op_replace_dir(idx, &path);
+                self.op_replace_dir(idx, &path, expected);
                 Some(Self::validated(path, expected))
             }
             DeltaOp::Symlink {
@@ -1081,7 +1114,100 @@ impl<'a> Sim<'a> {
         }
     }
 
-    fn op_replace_dir(&mut self, idx: usize, path: &RelPath) {
+    /// Returns the SHA-256 digest of a virtual regular file (`None` if it cannot be resolved; a
+    /// host read failure is recorded as a finding).
+    fn virtual_file_digest(&mut self, idx: usize, file: &VFile) -> Option<[u8; 32]> {
+        match &file.origin {
+            FileOrigin::Op(op_idx) => match self.changeset.ops.get(*op_idx) {
+                Some(DeltaOp::UpsertFile { sha256, .. }) => Some(*sha256),
+                _ => None,
+            },
+            FileOrigin::Host(origin) => {
+                match self
+                    .base
+                    .read_file_nofollow(origin, self.limits.max_file_bytes)
+                {
+                    Ok(Some(bf)) => Some(bf.sha256),
+                    Ok(None) => {
+                        self.structural(
+                            idx,
+                            RULE_BASE_IO,
+                            display(origin),
+                            "host file vanished while verifying a ReplaceDir expectation"
+                                .to_owned(),
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        self.base_fail(idx, origin, &BaseFail::from_gate(&err));
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verifies the declared `ReplaceDir` base expectation against the virtual pre-state of its
+    /// target. Returns `false` (recording `PS-VTREE-REPLACE-PRECONDITION`) on mismatch.
+    ///
+    /// `Unchecked` is accepted here only for absent targets and directories; whether the
+    /// directory expansion would delete existing host entries is checked after expansion.
+    fn check_replace_precondition(
+        &mut self,
+        idx: usize,
+        path: &RelPath,
+        state: &VNode,
+        from_host: bool,
+        expected: &BaseExpectation,
+    ) -> bool {
+        let (ok, label) = match expected {
+            BaseExpectation::MustNotExist => (matches!(state, VNode::Absent), "MustNotExist"),
+            BaseExpectation::MustBeDir => (matches!(state, VNode::Dir), "MustBeDir"),
+            BaseExpectation::MustMatchFile { sha256, mode } => {
+                let ok = match state {
+                    VNode::File(file) => {
+                        normalize_file_mode(file.mode) == normalize_file_mode(*mode)
+                            && self.virtual_file_digest(idx, file).as_ref() == Some(sha256)
+                    }
+                    _ => false,
+                };
+                (ok, "MustMatchFile")
+            }
+            BaseExpectation::MustMatchSymlink { target } => {
+                let ok = match state {
+                    VNode::Symlink if from_host => match self.base.read_link(path) {
+                        Ok(Some(actual)) => actual == *target,
+                        Ok(None) => false,
+                        Err(err) => {
+                            self.base_fail(idx, path, &BaseFail::from_gate(&err));
+                            false
+                        }
+                    },
+                    _ => false,
+                };
+                (ok, "MustMatchSymlink")
+            }
+            BaseExpectation::Unchecked => (
+                !matches!(state, VNode::File(_) | VNode::Symlink),
+                "Unchecked",
+            ),
+        };
+        if !ok {
+            self.structural(
+                idx,
+                RULE_REPLACE_PRECONDITION,
+                display(path),
+                format!(
+                    "ReplaceDir base expectation {label} does not hold for the virtual pre-state \
+                     of its target ({}); no host entries are removed",
+                    state.label()
+                ),
+            );
+        }
+        ok
+    }
+
+    fn op_replace_dir(&mut self, idx: usize, path: &RelPath, expected: &BaseExpectation) {
         if self.prepare_target(idx, path, true, false).is_none() {
             return;
         }
@@ -1108,64 +1234,61 @@ impl<'a> Sim<'a> {
                 return;
             }
         };
-        self.outcome
-            .replace_dir_target_was_dir
-            .insert(idx, matches!(state, VNode::Dir));
         let mut expanded: Vec<ExpandedDelete> = Vec::new();
-        match &state {
-            VNode::Special => {
-                self.structural(
-                    idx,
-                    RULE_SPECIAL,
-                    display(path),
-                    "cannot replace a special filesystem node".to_owned(),
-                );
-                return;
-            }
-            VNode::Dir => {
-                let top_level_git = path.depth() == 1 && path.fold_key() == ".git";
-                if !top_level_git && !self.hidden(path.fold_key(), true) {
-                    // On failure a finding is already recorded; keep the partial expansion so
-                    // the virtual state stays consistent for later operations.
-                    let _ = self.expand_host_dir(idx, path, &mut expanded);
+        if matches!(state, VNode::Special) {
+            self.structural(
+                idx,
+                RULE_SPECIAL,
+                display(path),
+                "cannot replace a special filesystem node".to_owned(),
+            );
+            return;
+        }
+        // The declared expectation is bound into `op_digest`, so it must hold for the virtual
+        // pre-state before any host entry is scheduled for deletion.
+        if self.check_replace_precondition(idx, path, &state, from_host, expected) {
+            match (&state, expected) {
+                (VNode::Dir, _) => {
+                    let top_level_git = path.depth() == 1 && path.fold_key() == ".git";
+                    if !top_level_git && !self.hidden(path.fold_key(), true) {
+                        // On failure a finding is already recorded; keep the partial expansion
+                        // so the virtual state stays consistent for later operations.
+                        let _ = self.expand_host_dir(idx, path, &mut expanded);
+                    }
                 }
-            }
-            VNode::File(_) if from_host => {
-                match self
-                    .base
-                    .read_file_nofollow(path, self.limits.max_file_bytes)
-                {
-                    Ok(Some(bf)) => expanded.push(ExpandedDelete {
+                // Verified host file/symlink: the self-delete carries the declared expectation.
+                (VNode::File(_), BaseExpectation::MustMatchFile { sha256, mode }) if from_host => {
+                    expanded.push(ExpandedDelete {
                         rel_path: path.clone(),
-                        expected: BaseExpectation::must_match_file(bf.sha256, bf.meta.mode),
+                        expected: BaseExpectation::must_match_file(*sha256, *mode),
                         is_dir: false,
                         is_symlink: false,
-                    }),
-                    Ok(None) => self.structural(
-                        idx,
-                        RULE_BASE_IO,
-                        display(path),
-                        "host file vanished during ReplaceDir expansion".to_owned(),
-                    ),
-                    Err(err) => self.base_fail(idx, path, &BaseFail::from_gate(&err)),
+                    });
                 }
+                (VNode::Symlink, BaseExpectation::MustMatchSymlink { .. }) if from_host => {
+                    expanded.push(ExpandedDelete {
+                        rel_path: path.clone(),
+                        expected: expected.clone(),
+                        is_dir: false,
+                        is_symlink: true,
+                    });
+                }
+                _ => {}
             }
-            VNode::Symlink if from_host => match self.base.read_link(path) {
-                Ok(Some(target)) => expanded.push(ExpandedDelete {
-                    rel_path: path.clone(),
-                    expected: BaseExpectation::MustMatchSymlink { target },
-                    is_dir: false,
-                    is_symlink: true,
-                }),
-                Ok(None) => self.structural(
+            if *expected == BaseExpectation::Unchecked && !expanded.is_empty() {
+                self.structural(
                     idx,
-                    RULE_BASE_IO,
+                    RULE_REPLACE_PRECONDITION,
                     display(path),
-                    "host symlink vanished during ReplaceDir expansion".to_owned(),
-                ),
-                Err(err) => self.base_fail(idx, path, &BaseFail::from_gate(&err)),
-            },
-            VNode::File(_) | VNode::Symlink | VNode::Absent => {}
+                    format!(
+                        "ReplaceDir with an Unchecked base expectation would delete {} existing \
+                         host entr{}; declare MustBeDir instead",
+                        expanded.len(),
+                        if expanded.len() == 1 { "y" } else { "ies" }
+                    ),
+                );
+                expanded.clear();
+            }
         }
         // Reverse byte order guarantees every descendant precedes its parent directory.
         expanded.sort_by(|a, b| {
@@ -1975,10 +2098,129 @@ mod tests {
             implicit,
             vec![(0, vec!["a/b", "a/b/c"]), (3, vec!["pkg/sub"])]
         );
-        assert_eq!(out.replace_dir_target_was_dir.get(&2), Some(&true));
-        assert_eq!(out.replace_dir_target_was_dir.get(&4), Some(&false));
-        assert_eq!(out.replace_dir_target_was_dir.get(&6), Some(&false));
-        assert_eq!(out.replace_dir_target_was_dir.get(&7), Some(&false));
+        let expanded: Vec<(usize, Vec<&str>)> = out
+            .expanded_replace_dirs
+            .iter()
+            .map(|(i, v)| (*i, v.iter().map(|e| e.rel_path.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            expanded,
+            vec![
+                (2, vec!["pkg/x"]),
+                (4, vec!["cfg"]),
+                (6, Vec::new()),
+                (7, Vec::new())
+            ]
+        );
+    }
+
+    fn replace(path: &str, expected: BaseExpectation) -> DeltaOp {
+        DeltaOp::ReplaceDir {
+            rel_path: path.into(),
+            expected,
+        }
+    }
+
+    #[test]
+    fn replace_dir_precondition_must_hold_for_virtual_pre_state() {
+        let base = Mock::new(&[
+            ("d", M::Dir),
+            ("d/a.txt", M::File(b"a".to_vec(), 0o644)),
+            ("empty", M::Dir),
+            ("f", M::File(b"f".to_vec(), 0o644)),
+            ("l", M::Link(b"target".to_vec())),
+        ]);
+        let reject = |op: DeltaOp| {
+            let out = run(vec![op.clone()], &base);
+            assert!(
+                has(&out, 0, RULE_REPLACE_PRECONDITION),
+                "{op:?}: {:?}",
+                rules(&out)
+            );
+            let finding = out
+                .errors
+                .iter()
+                .find(|(_, f)| f.rule_id == RULE_REPLACE_PRECONDITION)
+                .map(|(_, f)| f.clone())
+                .unwrap();
+            assert_eq!(finding.tier, Tier::StructuralError);
+            assert_eq!(finding.severity, Severity::Error);
+            assert_eq!(finding.verdict, Verdict::Error);
+            assert!(!finding.approvable);
+            // No host entry is ever scheduled for deletion on a failed precondition.
+            assert!(out.expanded_replace_dirs[&0].is_empty(), "{op:?}");
+        };
+        // MustNotExist only holds for absent targets.
+        reject(replace("d", BaseExpectation::MustNotExist));
+        reject(replace("f", BaseExpectation::MustNotExist));
+        reject(replace("l", BaseExpectation::MustNotExist));
+        // MustBeDir only holds for directories.
+        reject(replace("missing", BaseExpectation::MustBeDir));
+        reject(replace("f", BaseExpectation::MustBeDir));
+        reject(replace("l", BaseExpectation::MustBeDir));
+        // MustMatchFile requires a regular file with matching digest and normalized mode.
+        reject(replace("d", file_exp(b"f")));
+        reject(replace("f", file_exp(b"other")));
+        reject(replace(
+            "f",
+            BaseExpectation::must_match_file(sha256_bytes(b"f"), 0o755),
+        ));
+        reject(replace("missing", file_exp(b"f")));
+        // MustMatchSymlink requires a symlink with the exact target.
+        reject(replace(
+            "l",
+            BaseExpectation::MustMatchSymlink {
+                target: b"elsewhere".to_vec(),
+            },
+        ));
+        reject(replace(
+            "f",
+            BaseExpectation::MustMatchSymlink {
+                target: b"target".to_vec(),
+            },
+        ));
+        // Unchecked never deletes existing host entries.
+        reject(replace("d", BaseExpectation::Unchecked));
+        reject(replace("f", BaseExpectation::Unchecked));
+        reject(replace("l", BaseExpectation::Unchecked));
+
+        // Matching expectations are accepted.
+        let out = run(
+            vec![
+                replace("d", BaseExpectation::MustBeDir),
+                replace("missing", BaseExpectation::MustNotExist),
+                replace(
+                    "f",
+                    BaseExpectation::must_match_file(sha256_bytes(b"f"), 0o100_644),
+                ),
+                replace(
+                    "l",
+                    BaseExpectation::MustMatchSymlink {
+                        target: b"target".to_vec(),
+                    },
+                ),
+                replace("fresh", BaseExpectation::Unchecked),
+                replace("empty", BaseExpectation::Unchecked),
+            ],
+            &base,
+        );
+        assert!(out.errors.is_empty(), "{:?}", rules(&out));
+        assert_eq!(out.expanded_replace_dirs[&0].len(), 1);
+        assert!(out.expanded_replace_dirs[&1].is_empty());
+        assert_eq!(out.expanded_replace_dirs[&2][0].expected, file_exp(b"f"));
+        assert!(out.expanded_replace_dirs[&3][0].is_symlink);
+        assert!(out.expanded_replace_dirs[&4].is_empty());
+        assert!(out.expanded_replace_dirs[&5].is_empty());
+
+        // A virtual file created earlier in the delta is verified against its declared digest.
+        let out = run(
+            vec![
+                upsert("v", b"virtual"),
+                replace("v", file_exp(b"different")),
+            ],
+            &Mock::default(),
+        );
+        assert!(has(&out, 1, RULE_REPLACE_PRECONDITION), "{:?}", rules(&out));
     }
 
     #[test]

@@ -92,6 +92,13 @@ pub struct Policy {
     /// Workspace-relative path of the active policy file (self-protected as `Tier::QuarantineHard`,
     /// in addition to unconditional protection of `.patchseal.toml` at any depth).
     pub active_policy_rel_path: Option<RelPath>,
+    /// Raw SHA-256 digest of the loaded policy file bytes (`None` when using in-memory defaults
+    /// with no on-disk policy file). Sealed into [`crate::ApplyPlan`] for live revalidation.
+    pub policy_file_sha256: Option<[u8; 32]>,
+    /// Canonical host path of an external `--policy` file outside the target workspace root
+    /// (`None` when using an in-workspace policy or in-memory defaults). Sealed into
+    /// [`crate::ApplyPlan`] for live revalidation under the apply lock.
+    pub external_policy_path: Option<std::path::PathBuf>,
 }
 
 impl Default for Policy {
@@ -104,6 +111,8 @@ impl Default for Policy {
             rules: RuleOverrides::default(),
             approved_pins: Vec::new(),
             active_policy_rel_path: RelPath::parse_str(".patchseal.toml", &Limits::default()).ok(),
+            policy_file_sha256: None,
+            external_policy_path: None,
         }
     }
 }

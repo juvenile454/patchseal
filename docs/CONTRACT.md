@@ -34,7 +34,7 @@ This document is the single source of truth for all module interfaces, security 
   - `B != S` and `H == S` -> identical post-image -> **No-op**.
   - `B != S`, `H != B`, and `H != S` -> **Conflict / Base-Drift** (`BaseExpectation` stays bound to `B`, so Phase-1 drift detection rejects silent overwrite or delete).
 - **Two-way quickstart (`check --from <sandbox> --to <host>` without `--baseline`):**
-  Permitted for read-only inspection and non-destructive evaluation, explicitly marked `SyncMode::TwoWayNoBaseline` in `Report` with a visible warning. Destructive syncs (`--prune-missing`, `detect_deletes: true`, or any `DeleteFile`/`DeleteSymlink`/`DeleteDir` action under `SyncMode::TwoWayNoBaseline` during `apply`) are **rejected fail-closed** with `GateError::BaselineRequired` (enforced in both adapters and `ApplyRoot`).
+  Permitted for read-only inspection and non-destructive evaluation, explicitly marked `SyncMode::TwoWayNoBaseline` in `Report` with a visible warning. Destructive syncs (`--prune-missing`, `detect_deletes: true`, or any `DeleteFile`/`DeleteSymlink`/`DeleteDir`/`Rename` action under `SyncMode::TwoWayNoBaseline` during `apply`) are **rejected fail-closed** with `GateError::BaselineRequired` / `ApplyError::BaselineRequired` (enforced in both adapters and `ApplyRoot`).
 - **Unified `TransferScope`:**
   Host-defined (never parsed from untrusted `.gitignore`!), identically enforced across `BaselineManifest`, `DirectoryDelta`, `TarArchive`, pruning, and `ApplyRoot`:
   - `include_gitignored: bool` (default `false`). When `false`, directories whose folded component matches `excluded_dirs` (default sorted: `[".direnv", ".venv", "__pycache__", "node_modules", "target", "venv"]`) are excluded from capture, transfer, and deletion pruning. Regular files whose filename equals an excluded dir name (e.g., a file named `target`) are **not** excluded — `is_path_excluded(rel_path, is_dir)` checks parent components for files and all components for directories.
@@ -53,7 +53,7 @@ This document is the single source of truth for all module interfaces, security 
   - **`op_digest`** (`"patchseal.op_digest.v1\0"`):
     Binds `op_kind`, canonical `rel_path` (or raw bytes if invalid), optional `from_path` (`Rename`), primary `BaseExpectation` (normalized file mode via `normalize_file_mode`), optional secondary `BaseExpectation` (`expected_to` for `Rename`), post-image metadata/digest (normalized mode, `post_sha256`, target bytes, or OID), and every expanded `ReplaceDir` child deletion `(rel_path, BaseExpectation)` in canonical order.
   - **`plan_sha256`** (`"patchseal.plan.v1\0"`):
-    Binds `SyncMode`, `scope.scope_digest()`, `policy.policy_sha256()`, canonically sorted `HostRefManifest` records `(rel_path, sha256, kind, parse_ok)`, every `OpDecision` `(op_index, op_digest, verdict, tier, approvable)`, and every physically ordered `PlannedAction`.
+    Binds `SyncMode`, `scope.scope_digest()`, `policy.policy_sha256()`, canonically sorted `HostRefManifest` records `(rel_path, sha256, kind, parse_ok)`, canonically sorted `checked_absent_manifests`, canonically sorted `checked_dir_manifests`, every `OpDecision` `(op_index, op_digest, verdict, tier, approvable)`, and every physically ordered `PlannedAction`.
   - **Engine content-digest re-verification:** `engine::evaluate()` always recomputes `sha256_bytes(content)` for every `DeltaOp::UpsertFile` and rejects any mismatch against the declared `sha256` with `Verdict::Error`.
 - **`Rename` v0.1 contract:**
   - `expected_from` must be `BaseExpectation::MustMatchFile` (renaming a directory or symlink is `Verdict::Error`, preventing uninspected subtree relocation such as `Rename tmp -> .github`).
@@ -63,8 +63,10 @@ This document is the single source of truth for all module interfaces, security 
   - Every `DeltaOp::Symlink` and `DeltaOp::Gitlink` evaluates to `Verdict::Error` (`approvable = false`, no `ApplyPlan`). `policy::loader` rejects `defaults.reject_symlinks = false` fail-closed in v0.1 (`GateError::PolicyParse`). Deleting an existing host symlink (`DeleteSymlink`) is supported and evaluated through all policy tiers.
 - **Strict approval matrix (enforced over sealed `op_summaries` in `ApplyPlan`):**
   - `Verdict::Allow` (`Exit 0`): no approval required (`--expect-plan` optional, verified if supplied).
-  - `Verdict::SemanticReview` (`Exit 1`): requires `--expect-plan <plan_sha256>` plus either `--approve-semantic` or matching `--approve <op_digest>` / host `.patchseal.toml` `[[approved_pins]]`.
+  - `Verdict::SemanticReview` (`Exit 1`): requires `--expect-plan <plan_sha256>` plus either `--approve-semantic` or matching `--approve <op_digest>`, OR a matching host `.patchseal.toml` `[[approved_pins]]` entry (supplying CLI `--approve` or `--approve-semantic` without `--expect-plan` always fails with `ApplyError::PlanDigestRequired`).
   - `Verdict::Quarantine` (`Exit 2`): requires matching `--approve <op_digest>` plus `--expect-plan <plan_sha256>`, OR a matching host `.patchseal.toml` `[[approved_pins]]` entry (supplying CLI `--approve` or `--approve-semantic` without `--expect-plan` fails with `ApplyError::PlanDigestRequired`).
+  - Host `.patchseal.toml` `[[approved_pins]]` are explicit host-owned `op_digest` grants bound to exact path, operation kind, pre-image, post-image, and expanded subtree (not plan-bound).
+  - **Live apply context revalidation:** `ApplyPlan` seals the evaluation root `(st_dev, st_ino)` (in-memory seal supplied by `HostFsSnapshot`, not hashed into `plan_sha256`; custom `BaseSnapshot` implementations must supply accurate metadata), sealed policy `Limits`, active policy provenance (`active_policy_rel_path`, `policy_file_sha256`, and optional `external_policy_path`), consulted `HostRefManifest`s, `checked_absent_manifests`, and `checked_dir_manifests`. `ApplyRoot` re-verifies all of them under the cooperative root lock before mutating the host.
   - Any supplied CLI `--approve <op_digest>` pin that does not match any operation in the plan fails closed with `ApplyError::UnknownApprovalPin`.
   - `Verdict::Error` (`Exit 3`): never approvable.
 - **Injection-safe CLI UX:** Approval flags accept only 64-character hex digests (`--expect-plan <hex64>`, `--approve <hex64>`, `--approve-file <json>`). Text output never embeds unquoted untrusted paths into copy-paste commands.
@@ -105,7 +107,7 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
 
 | Field | Default | Enforced before allocation in |
 |---|---:|---|
-| `max_scan_entries` | `200_000` | `HostFsSnapshot`, `BaselineManifest`, `DirectoryDelta` |
+| `max_scan_entries` | `200_000` | `HostFsSnapshot`, `BaselineManifest`, `DirectoryDelta`, `TarArchive` |
 | `max_delta_ops` | `5_000` | `DirectoryDelta`, `TarArchive`, `engine::evaluate` |
 | `max_file_bytes` | `16 MiB` (`16_777_216`) | `fs_safe`, `DirectoryDelta`, `TarArchive`, `ContentSource` |
 | `max_total_delta_bytes` | `128 MiB` (`134_217_728`) | `DirectoryDelta`, `TarArchive`, `engine::evaluate` |
@@ -245,15 +247,21 @@ Every entry uses strictly one of four labels:
 ## 6. CLI Interface Contract (`crates/patchseal-cli`)
 
 Subcommands:
-- `patchseal baseline --to <host-dir> --out <manifest.json> [--include-gitignored] [--worktree]`
-- `patchseal check (--from <sandbox-dir> | --tar <archive.tar>) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--format text|json]`
-- `patchseal apply (--from <sandbox-dir> | --tar <archive.tar>) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--expect-plan <sha256>] [--approve <op_digest>...] [--approve-file <json>] [--approve-semantic] [--dry-run] [--format text|json]`
+- `patchseal baseline --to <host-dir> --out <manifest.json> [--policy <file>] [--include-gitignored] [--worktree] [--format text|json]`
+- `patchseal check (--from <sandbox-dir> | --tar <archive.tar|->) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--format text|json]`
+- `patchseal apply (--from <sandbox-dir> | --tar <archive.tar|->) --to <host-dir> [--baseline <manifest.json>] [--policy <file>] [--prune-missing] [--worktree] [--include-gitignored] [--expect-plan <sha256>] [--approve <op_digest>...] [--approve-file <json>] [--approve-semantic] [--dry-run] [--format text|json]`
+
+Control-file trust boundary:
+- `--policy`, `--baseline`, and `--approve-file` must NEVER originate inside `--from` (rejected fail-closed with exit `3`).
+- `--approve-file`, `--baseline`, and `baseline --out` are also rejected fail-closed if placed inside `--to` (so transferred deltas cannot overwrite trusted baseline or approval control files); `--policy` inside `--to` is self-protected via `active_policy_rel_path`. Note: canonical path containment prevents accidental in-tree placement, but does not by itself establish independent storage against pre-existing hardlinks or bind mounts created by a privileged host process.
+- `--approve-file <json>` schema v1 (no BOM, no duplicate/unknown keys): optional `schema_version` (`1`), optional `expect_plan_sha256` (hex64), optional `approve_semantic` (bool), optional `approved_ops` (array of hex64), optional `pins` (array of `{ "op_digest": "<hex64>", "reason"?: "..." }`).
 
 Exit codes and stream contract:
-- **`baseline`:** Exit `0` on success (writes manifest JSON to `--out`), Exit `3` on error.
+- **`baseline`:** Exit `0` on success (writes manifest JSON to `--out`; `--format json` prints `{"schema_version":1,"out":...,"entries":...,"baseline_sha256":...}`), Exit `3` on error.
 - **`check`:** Prints `Report` (text or JSON) to `stdout`; Exit `0` (`Allow`), `1` (`SemanticReview`), `2` (`Quarantine`), `3` (`Error` / CLI / I/O / parse error).
 - **`apply`:**
   - If all required approvals are satisfied (or verdict is `Allow`) and apply (or `--dry-run`) succeeds: prints `ApplySummary` (text or JSON) to `stdout` and exits **`0`**.
-  - If approvals are missing: prints `Report` (text or JSON) to `stdout`, concise diagnostic to `stderr`, and exits with the report exit code (`1` for unapproved `SemanticReview`, `2` for unapproved `Quarantine`).
-  - If evaluation yields `Verdict::Error`, or if `--expect-plan` mismatches, or if an unknown pin / base drift / apply failure occurs: prints diagnostics to `stderr` (and report/error JSON to `stdout` when `--format json` and a report exists) and exits **`3`**.
+  - If approvals are missing: prints `Report` (text or JSON) to `stdout`, concise digest-only diagnostic (without raw untrusted paths) to `stderr`, and exits with the report exit code (`1` for unapproved `SemanticReview`, `2` for unapproved `Quarantine`).
+  - If evaluation yields `Verdict::Error`: prints `Report` (text or JSON) to `stdout`, diagnostic to `stderr`, and exits **`3`**.
+  - If `--expect-plan` mismatches, or an unknown pin / base drift / apply / runtime error occurs: prints diagnostic to `stderr` (and `{"schema_version":1,"error":...}` to `stdout` when `--format json`) and exits **`3`**.
 - `stdout` carries only structured report/summary output; `stderr` carries diagnostics and error messages.

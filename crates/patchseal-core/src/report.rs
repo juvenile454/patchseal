@@ -563,6 +563,13 @@ impl PlannedActionKind {
         )
     }
 
+    /// Returns `true` if this action is destructive (deletes an entry or removes/replaces via `Rename`),
+    /// requiring a complete pre-session baseline (`SyncMode::ThreeWay`).
+    #[must_use]
+    pub const fn is_destructive(&self) -> bool {
+        self.is_delete() || matches!(self, Self::Rename { .. })
+    }
+
     pub(crate) fn encode_into(&self, h: &mut HashWriter) {
         match self {
             Self::DeleteFile { rel_path, expected } => {
@@ -634,6 +641,14 @@ pub struct ApplyPlan {
     sync_mode: SyncMode,
     scope: TransferScope,
     policy_sha256: [u8; 32],
+    limits: crate::types::Limits,
+    root_identity: Option<(u64, u64)>,
+    host_ref_manifests: Vec<HostRefManifest>,
+    checked_absent_manifests: Vec<RelPath>,
+    checked_dir_manifests: Vec<RelPath>,
+    active_policy_rel_path: Option<RelPath>,
+    policy_file_sha256: Option<[u8; 32]>,
+    external_policy_path: Option<PathBuf>,
     policy_approved_ops: Vec<[u8; 32]>,
     op_summaries: Vec<SealedOpSummary>,
     actions: Vec<PlannedAction>,
@@ -648,6 +663,14 @@ impl ApplyPlan {
         sync_mode: SyncMode,
         scope: TransferScope,
         policy_sha256: [u8; 32],
+        limits: crate::types::Limits,
+        root_identity: Option<(u64, u64)>,
+        host_ref_manifests: Vec<HostRefManifest>,
+        checked_absent_manifests: Vec<RelPath>,
+        checked_dir_manifests: Vec<RelPath>,
+        active_policy_rel_path: Option<RelPath>,
+        policy_file_sha256: Option<[u8; 32]>,
+        external_policy_path: Option<PathBuf>,
         policy_approved_ops: Vec<[u8; 32]>,
         op_summaries: Vec<SealedOpSummary>,
         actions: Vec<PlannedAction>,
@@ -658,6 +681,14 @@ impl ApplyPlan {
             sync_mode,
             scope,
             policy_sha256,
+            limits,
+            root_identity,
+            host_ref_manifests,
+            checked_absent_manifests,
+            checked_dir_manifests,
+            active_policy_rel_path,
+            policy_file_sha256,
+            external_policy_path,
             policy_approved_ops,
             op_summaries,
             actions,
@@ -692,6 +723,54 @@ impl ApplyPlan {
     #[must_use]
     pub const fn policy_sha256(&self) -> [u8; 32] {
         self.policy_sha256
+    }
+
+    /// Returns the policy resource budgets sealed at evaluation time.
+    #[must_use]
+    pub const fn limits(&self) -> &crate::types::Limits {
+        &self.limits
+    }
+
+    /// Returns the `(st_dev, st_ino)` identity of the host root evaluated for this plan, if any.
+    #[must_use]
+    pub const fn root_identity(&self) -> Option<(u64, u64)> {
+        self.root_identity
+    }
+
+    /// Returns the host reference manifests consulted during evaluation for live apply revalidation.
+    #[must_use]
+    pub fn host_ref_manifests(&self) -> &[HostRefManifest] {
+        &self.host_ref_manifests
+    }
+
+    /// Returns candidate host manifest paths observed absent during evaluation for live apply revalidation.
+    #[must_use]
+    pub fn checked_absent_manifests(&self) -> &[RelPath] {
+        &self.checked_absent_manifests
+    }
+
+    /// Returns candidate host manifest paths observed as directories during evaluation for live apply revalidation.
+    #[must_use]
+    pub fn checked_dir_manifests(&self) -> &[RelPath] {
+        &self.checked_dir_manifests
+    }
+
+    /// Returns the workspace-relative active policy path sealed at evaluation time, if any.
+    #[must_use]
+    pub fn active_policy_rel_path(&self) -> Option<&RelPath> {
+        self.active_policy_rel_path.as_ref()
+    }
+
+    /// Returns the raw SHA-256 of the loaded policy file bytes (`None` if default in-memory policy).
+    #[must_use]
+    pub const fn policy_file_sha256(&self) -> Option<[u8; 32]> {
+        self.policy_file_sha256
+    }
+
+    /// Returns the trusted external `--policy` file path outside the workspace root, if any.
+    #[must_use]
+    pub fn external_policy_path(&self) -> Option<&std::path::Path> {
+        self.external_policy_path.as_deref()
     }
 
     /// Returns pre-approved `op_digest` pins sourced from the trusted host `.patchseal.toml`.
@@ -908,12 +987,15 @@ pub(crate) fn compute_op_digest(
 /// Computes the deterministic domain-separated `plan_sha256` digest over all plan inputs.
 ///
 /// Sorts `host_ref_manifests` canonically internally so caller ordering cannot alter the digest.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn compute_plan_sha256(
     sync_mode: SyncMode,
     scope: &TransferScope,
     policy_sha256: &[u8; 32],
     host_ref_manifests: &[HostRefManifest],
+    checked_absent_manifests: &[RelPath],
+    checked_dir_manifests: &[RelPath],
     op_decisions: &[OpDecision],
     actions: &[PlannedAction],
 ) -> [u8; 32] {
@@ -938,6 +1020,22 @@ pub(crate) fn compute_plan_sha256(
         h.write_fixed(&m.sha256);
         h.write_u8(m.kind.domain_tag());
         h.write_bool(m.parse_ok);
+    }
+
+    let mut sorted_absent: Vec<&RelPath> = checked_absent_manifests.iter().collect();
+    sorted_absent.sort();
+    sorted_absent.dedup();
+    h.write_u64(sorted_absent.len() as u64);
+    for p in sorted_absent {
+        h.write_bytes(p.as_str().as_bytes());
+    }
+
+    let mut sorted_dirs: Vec<&RelPath> = checked_dir_manifests.iter().collect();
+    sorted_dirs.sort();
+    sorted_dirs.dedup();
+    h.write_u64(sorted_dirs.len() as u64);
+    for p in sorted_dirs {
+        h.write_bytes(p.as_str().as_bytes());
     }
 
     h.write_u64(op_decisions.len() as u64);

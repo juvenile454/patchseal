@@ -112,7 +112,12 @@ pub fn load_from_trusted_path(
     limits: &Limits,
 ) -> Result<Policy, GateError> {
     let bytes = read_trusted_file(path, limits)?;
-    parse_policy_toml(&bytes, active_policy_rel_path, limits)
+    let mut policy = parse_policy_toml(&bytes, active_policy_rel_path.clone(), limits)?;
+    if active_policy_rel_path.is_none() {
+        policy.external_policy_path =
+            Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    }
+    Ok(policy)
 }
 
 #[cfg(unix)]
@@ -127,6 +132,7 @@ fn read_trusted_file(path: &Path, limits: &Limits) -> Result<Vec<u8>, GateError>
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::NOFOLLOW
             | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOCTTY
             | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
@@ -228,6 +234,8 @@ pub fn parse_policy_toml(
         rules: RuleOverrides::default(),
         approved_pins: Vec::new(),
         active_policy_rel_path,
+        policy_file_sha256: None,
+        external_policy_path: None,
     };
 
     if let Some(v) = root.get("limits") {
@@ -245,6 +253,7 @@ pub fn parse_policy_toml(
     if let Some(v) = root.get("approved_pins") {
         policy.approved_pins = parse_pins(v)?;
     }
+    policy.policy_file_sha256 = Some(crate::types::sha256_bytes(bytes));
     Ok(policy)
 }
 
@@ -573,9 +582,11 @@ mod tests {
 
     #[test]
     fn minimal_schema_v1_uses_defaults() {
-        let p = parse("schema_version = 1\n").unwrap();
+        let src = "schema_version = 1\n";
+        let p = parse(src).unwrap();
         let expected = Policy {
             active_policy_rel_path: Some(rel(".patchseal.toml")),
+            policy_file_sha256: Some(crate::types::sha256_bytes(src.as_bytes())),
             ..Policy::default()
         };
         assert_eq!(p, expected);

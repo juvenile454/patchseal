@@ -377,12 +377,12 @@ impl fmt::Display for ApplyError {
                 write!(f, "operation on '{rel_path}' is not approvable: {reason}")
             }
             Self::ApprovalRequired {
-                rel_path,
+                rel_path: _,
                 op_digest,
                 tier,
             } => write!(
                 f,
-                "approval required for '{rel_path}' ({tier}): pin op_digest {op_digest}"
+                "approval required ({tier}): pin op_digest {op_digest} (see report for path)"
             ),
             Self::SemanticApprovalRequired { plan_sha256 } => write!(
                 f,
@@ -457,26 +457,10 @@ impl std::error::Error for ApplyError {
 /// Safely escapes arbitrary raw bytes into a printable ASCII representation for error messages.
 #[must_use]
 pub fn escape_raw_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
     match std::str::from_utf8(bytes) {
-        Ok(s) => {
-            for c in s.chars() {
-                if c == '\\' {
-                    out.push_str("\\\\");
-                } else if c.is_control()
-                    || crate::path::unicode_tables::is_bidi_control(c)
-                    || crate::path::unicode_tables::is_zero_width_or_invisible(c)
-                    || crate::path::unicode_tables::is_unicode_tag(c)
-                    || crate::path::unicode_tables::is_format_cf(c)
-                {
-                    use fmt::Write as _;
-                    let _ = write!(out, "\\u{{{:04X}}}", c as u32);
-                } else {
-                    out.push(c);
-                }
-            }
-        }
+        Ok(s) => crate::unicode::escape_for_display(s),
         Err(_) => {
+            let mut out = String::with_capacity(bytes.len());
             for &b in bytes {
                 if b == b'\\' {
                     out.push_str("\\\\");
@@ -487,7 +471,7 @@ pub fn escape_raw_bytes(bytes: &[u8]) -> String {
                     let _ = write!(out, "\\x{b:02X}");
                 }
             }
+            out
         }
     }
-    out
 }

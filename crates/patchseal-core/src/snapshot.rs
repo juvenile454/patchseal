@@ -464,8 +464,10 @@ fn decode_hex_lower(hex: &str) -> Option<Vec<u8>> {
     if !raw.len().is_multiple_of(2) {
         return None;
     }
-    raw.chunks_exact(2)
-        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
         .collect()
 }
 

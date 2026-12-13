@@ -1321,7 +1321,13 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
         let (td, sd) = setup();
         let name = std::ffi::OsStr::from_bytes(b"\xffraw");
-        std::fs::write(td.path().join("dir").join(name), b"x").unwrap();
+        if let Err(err) = std::fs::write(td.path().join("dir").join(name), b"x") {
+            if rustix::io::Errno::from_io_error(&err) == Some(rustix::io::Errno::ILSEQ) {
+                // APFS enforces valid UTF-8 filenames in the kernel (EILSEQ); skip on such FS.
+                return;
+            }
+            panic!("failed to create non-UTF-8 test entry: {err}");
+        }
         let list = sd.list_dir_rel(&DirTarget::Subdir(rel("dir")), 10).unwrap();
         let e = list
             .iter()

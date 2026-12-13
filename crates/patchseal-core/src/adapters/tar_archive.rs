@@ -1852,9 +1852,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_typeflags() {
-        for t in [
-            b'g', b'1', b'3', b'4', b'6', b'S', b'M', b'V', b'7', b'Z', b'A', b'D', b'N',
-        ] {
+        for t in *b"g1346SMV7ZADN" {
             let msg = tar_err(run(&Tb::default().typed(t, "x", b"").eof()));
             assert!(msg.contains("typeflag"), "{msg}");
         }

@@ -786,6 +786,9 @@ mod unix_impl {
         to_dir: BorrowedFd<'_>,
         to: &str,
     ) -> std::io::Result<()> {
+        // Keep optional `cap-std` referenced on non-Apple targets where `apply` uses `rustix`
+        // directly (Cargo does not support target-specific optional dependencies).
+        use cap_std as _;
         rustix::fs::renameat(from_dir, from, to_dir, to).map_err(std::io::Error::from)
     }
 

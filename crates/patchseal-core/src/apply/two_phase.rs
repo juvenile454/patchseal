@@ -1696,6 +1696,15 @@ mod tests {
             std::fs::symlink_metadata(self.path(rel)).is_ok()
         }
 
+        fn root_entries(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.host)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
         fn mode(&self, rel: &str) -> u32 {
             mode_of(&self.path(rel))
         }
@@ -2334,7 +2343,8 @@ mod tests {
             matches!(err, ApplyError::CaseCollision { ref existing, .. } if existing == "NOTES.txt"),
             "{err:?}"
         );
-        assert!(!fx.exists("notes.txt"));
+        assert_eq!(fx.root_entries(), vec!["NOTES.txt"]);
+        assert_eq!(fx.read("NOTES.txt"), b"host");
         assert!(fx.txn_leftovers().is_empty());
     }
 
@@ -2667,7 +2677,8 @@ mod tests {
             matches!(cause, ApplyError::CaseCollision { .. }),
             "{cause:?}"
         );
-        assert!(!fx.exists("readme.txt"));
+        assert_eq!(fx.root_entries(), vec!["README.TXT"]);
+        assert_eq!(fx.read("README.TXT"), b"host");
         assert!(fx.txn_leftovers().is_empty());
     }
 

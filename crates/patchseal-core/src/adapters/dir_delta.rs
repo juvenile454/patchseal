@@ -1964,28 +1964,39 @@ mod tests {
         );
         write(&e.sandbox, ".git./hooks/x", b"#!/bin/sh\n");
         let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
-        std::fs::write(e.sandbox.join(bad), b"payload").unwrap();
+        let non_utf8_created = match std::fs::write(e.sandbox.join(bad), b"payload") {
+            Ok(()) => true,
+            Err(err)
+                if rustix::io::Errno::from_io_error(&err) == Some(rustix::io::Errno::ILSEQ) =>
+            {
+                // APFS rejects non-UTF-8 filenames in the kernel; keep testing the other vectors.
+                false
+            }
+            Err(err) => panic!("failed to create non-UTF-8 test entry: {err}"),
+        };
 
         let cs = two_way(&e);
-        assert_eq!(
-            summary(&cs),
-            vec![
-                s(OpKind::CreateDir, ".VSCODE"),
-                s(OpKind::CreateDir, ".git."),
-                s(OpKind::CreateDir, "VSCODE~1"),
-                s(OpKind::UpsertFile, ".VSCODE/tasks.json"),
-                s(OpKind::UpsertFile, "bad\u{FFFD}"),
-            ]
-        );
-        let raw_bad = cs
-            .ops
-            .iter()
-            .find(|op| op.primary_raw_path().as_bytes() == b"bad\xff")
-            .unwrap();
-        assert!(matches!(
-            raw_bad,
-            DeltaOp::UpsertFile { content: ContentSource::InMemory(c), inode: None, .. } if c.is_empty()
-        ));
+        let mut expected = vec![
+            s(OpKind::CreateDir, ".VSCODE"),
+            s(OpKind::CreateDir, ".git."),
+            s(OpKind::CreateDir, "VSCODE~1"),
+            s(OpKind::UpsertFile, ".VSCODE/tasks.json"),
+        ];
+        if non_utf8_created {
+            expected.push(s(OpKind::UpsertFile, "bad\u{FFFD}"));
+        }
+        assert_eq!(summary(&cs), expected);
+        if non_utf8_created {
+            let raw_bad = cs
+                .ops
+                .iter()
+                .find(|op| op.primary_raw_path().as_bytes() == b"bad\xff")
+                .unwrap();
+            assert!(matches!(
+                raw_bad,
+                DeltaOp::UpsertFile { content: ContentSource::InMemory(c), inode: None, .. } if c.is_empty()
+            ));
+        }
         let report = eval(&e, &cs);
         assert_eq!(report.verdict, Verdict::Error);
         assert!(report.plan().is_none());

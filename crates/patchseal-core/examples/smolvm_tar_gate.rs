@@ -360,7 +360,7 @@ impl TarStream {
         hdr[156] = typeflag;
         hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
         // POSIX magic "ustar\0" followed by version "00".
-        hdr[257..265].copy_from_slice(&[b'u', b's', b't', b'a', b'r', 0, b'0', b'0']);
+        hdr[257..265].copy_from_slice(b"ustar\x0000");
         let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
         put_octal(&mut hdr[148..155], u64::from(sum))?;
         hdr[155] = b' ';

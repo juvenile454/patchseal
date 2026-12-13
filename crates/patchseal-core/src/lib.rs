@@ -7,7 +7,39 @@
 //! (`.patchseal.toml`), producing a deterministic [`Report`] and a cryptographically sealed
 //! [`ApplyPlan`] that can be applied via two-phase FD-confined [`apply::ApplyRoot`].
 //!
-//! # Quick Example
+//! # Quick Example (`tar` + `apply` features)
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "tar", feature = "apply"))]
+//! # fn demo(
+//! #     tar_bytes: &[u8],
+//! #     host: &std::path::Path,
+//! #     baseline: &patchseal_core::BaselineManifest,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
+//! use patchseal_core::{
+//!     ApplyRoot, ApprovalSet, HostFsSnapshot, Policy, TarDeltaOptions, TransferScope, Verdict,
+//!     apply, evaluate, from_tar_archive,
+//! };
+//!
+//! let policy = Policy::default();
+//! let snap = HostFsSnapshot::open(host, policy.limits.clone())?;
+//! let opts = TarDeltaOptions {
+//!     scope: TransferScope::default(),
+//!     prune_missing_as_deletes: true,
+//! };
+//! let cs = from_tar_archive(tar_bytes, &snap, Some(baseline), &opts, &policy.limits)?;
+//! let report = evaluate(&cs, &snap, &policy);
+//! if let (Verdict::Allow, Some(plan)) = (report.verdict, report.plan()) {
+//!     apply(&ApplyRoot::open(host)?, plan, &ApprovalSet::default(), false)?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See [`examples/smolvm_tar_gate.rs`](https://github.com/juvenile454/patchseal/blob/main/crates/patchseal-core/examples/smolvm_tar_gate.rs)
+//! for a complete offline walkthrough.
+//!
+//! # Custom `BaseSnapshot` (feature-free core)
 //!
 //! ```
 //! use patchseal_core::{

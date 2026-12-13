@@ -1,8 +1,13 @@
-# cargo-deny configuration for patchseal
+# cargo-deny configuration for patchseal (cargo-deny 0.16+ / v2 configuration format).
+#
+# Run locally with: cargo deny --all-features --locked check
+#
 # Note: `serde_core` lists `serde_derive` (and transitively `syn`) behind a `cfg(any())`
 # dependency for internal build reasons, so those package names may appear in `Cargo.lock`
-# even though neither crate is present in the active build graph for any target.
-# Verify active graph cleanliness with `cargo tree --workspace --all-features -e normal,build`.
+# even though neither crate is part of the active build graph for any target. cargo-deny
+# only evaluates edges that are active for the targets listed under `[graph]`, so the
+# `[bans]` deny list below still enforces their absence from the real dependency graph.
+# CI additionally checks `cargo tree --workspace --all-features -e normal,build` per target.
 
 [graph]
 all-features = true
@@ -10,14 +15,21 @@ targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
     "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
 ]
 
 [advisories]
-version = 2
+# Vulnerability advisories are always errors in the v2 format. Unmaintained and unsound
+# advisories are errors for every crate in the graph (workspace and transitive), and yanked
+# crate versions are rejected. Any exception must be listed explicitly under `ignore`.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 ignore = []
 
 [licenses]
-version = 2
+# Permissive licenses only. Copyleft licenses (GPL, AGPL, LGPL, MPL, ...) are
+# intentionally absent and therefore rejected.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -29,20 +41,28 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+exceptions = []
+# The allowlist is a policy, not an inventory: do not warn about permitted
+# licenses that the current dependency tree happens not to use.
+unused-allowed-license = "allow"
 
 [bans]
+# `cap-std` currently pulls two `io-lifetimes` major versions; keep this visible.
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
+# Heavyweight, C-toolchain, or proc-macro/derive crates that patchseal deliberately avoids.
 deny = [
-    { name = "git2" },
-    { name = "gix" },
-    { name = "syn" },
-    { name = "tree-sitter" },
-    { name = "globset" },
-    { name = "serde_yml" },
-    { name = "serde_derive" },
+    { crate = "git2", reason = "C toolchain (libgit2); patchseal does not link git" },
+    { crate = "gix", reason = "large dependency surface; not needed by the gate" },
+    { crate = "syn", reason = "proc-macro parser; Rust sources are analyzed with proc-macro2" },
+    { crate = "tree-sitter", reason = "C toolchain; not needed by the gate" },
+    { crate = "globset", reason = "policy uses exact component rules, not globs" },
+    { crate = "serde_yml", reason = "YAML is not parsed by patchseal" },
+    { crate = "serde_derive", reason = "no serde derives; keeps the build proc-macro free" },
 ]
+skip = []
+skip-tree = []
 
 [sources]
 unknown-registry = "deny"

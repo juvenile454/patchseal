@@ -1,0 +1,403 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+
+# Zero ambient permissions; every job requests exactly what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+# Release builds intentionally do not use a build cache, so no cached state from
+# other workflow runs can influence the published binaries.
+jobs:
+  verify:
+    name: Verify version, tests and packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Tag matches workspace version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+          for pkg in patchseal patchseal-core; do
+            crate_version="$(printf '%s' "$metadata" | python3 -c '
+          import json, sys
+          name = sys.argv[1]
+          pkgs = [p for p in json.load(sys.stdin)["packages"] if p["name"] == name]
+          if len(pkgs) != 1:
+              sys.exit("expected exactly one package named " + name)
+          print(pkgs[0]["version"])
+          ' "$pkg")"
+            if [ "$crate_version" != "$tag_version" ]; then
+              echo "::error::tag version '$tag_version' does not match $pkg version '$crate_version'"
+              exit 1
+            fi
+            echo "ok: $pkg $crate_version"
+          done
+
+      - name: cargo test (all features)
+        run: cargo test --workspace --locked --all-features
+
+      - name: cargo package (patchseal-core)
+        run: cargo package --locked -p patchseal-core
+
+      # `patchseal` depends on the unpublished `patchseal-core` of the same version.
+      # Packaging the whole workspace lets cargo verify the CLI against the locally
+      # packaged library through a temporary registry overlay.
+      - name: cargo package (workspace, verifies the CLI against the packaged library)
+        run: cargo package --locked --workspace
+
+      - name: List packaged files
+        run: |
+          set -euo pipefail
+          cargo package --locked -p patchseal-core --list
+          cargo package --locked -p patchseal --list --no-verify
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # Build jobs only read the repository. OIDC and attestation permissions live in the
+    # separate, checkout-free `attest` job, so no build step can mint provenance tokens.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Determine release label
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            label="$GITHUB_REF_NAME"
+          else
+            label="dev-${GITHUB_SHA:0:12}"
+          fi
+          if ! [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::unexpected characters in release label"
+            exit 1
+          fi
+          echo "RELEASE_LABEL=$label" >> "$GITHUB_ENV"
+
+      - name: cargo build (release)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" -p patchseal
+
+      - name: Verify binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/patchseal"
+          test -x "$bin"
+          file "$bin"
+          case "$TARGET" in
+            *-linux-musl)
+              # Capture first, so a failing readelf aborts the step instead of passing silently.
+              dyn_out="$(readelf -d "$bin")"
+              prog_out="$(readelf -l "$bin")"
+              if grep -Fq 'NEEDED' <<< "$dyn_out"; then
+                printf '%s\n' "$dyn_out"
+                echo "::error::musl binary has dynamic library dependencies"
+                exit 1
+              fi
+              if grep -Fq 'INTERP' <<< "$prog_out"; then
+                printf '%s\n' "$prog_out"
+                echo "::error::musl binary requests a dynamic loader"
+                exit 1
+              fi
+              echo "ok: statically linked"
+              "$bin" --version
+              ;;
+            aarch64-apple-darwin)
+              test "$(lipo -archs "$bin")" = "arm64"
+              ;;
+            x86_64-apple-darwin)
+              test "$(lipo -archs "$bin")" = "x86_64"
+              ;;
+          esac
+
+      - name: Stage tarball and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          name="patchseal-${RELEASE_LABEL}-${TARGET}"
+          stage="$RUNNER_TEMP/stage/$name"
+          mkdir -p "$stage" dist
+          cp "target/$TARGET/release/patchseal" "$stage/"
+          for f in README.md LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md; do
+            if [ ! -f "$f" ]; then
+              echo "::error::required release file '$f' is missing"
+              exit 1
+            fi
+            cp "$f" "$stage/"
+          done
+          tar -C "$RUNNER_TEMP/stage" -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          cat "$name.tar.gz.sha256"
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: Attest build provenance
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Checkout-free: this job sees only the downloaded build artifacts, and it is the only
+    # job that can request an OIDC token or write attestations.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: patchseal-*
+          path: dist
+          merge-multiple: true
+
+      # Keep this step identical to the verification step of the `publish` job.
+      - name: Verify artifact set and checksums
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.-]*$ ]]; then
+            echo "::error::unexpected tag name"
+            exit 1
+          fi
+          expected=()
+          for target in x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            expected+=("patchseal-${TAG}-${target}.tar.gz")
+          done
+          # The artifact set must be exactly the 3 tarballs plus their 3 checksum files.
+          want="$(for f in "${expected[@]}"; do printf '%s\n%s.sha256\n' "$f" "$f"; done | LC_ALL=C sort)"
+          have="$(for f in *; do printf '%s\n' "$f"; done | LC_ALL=C sort)"
+          if [ "$have" != "$want" ]; then
+            ls -la
+            echo "::error::artifact set does not match the expected release files"
+            exit 1
+          fi
+          for f in "${expected[@]}"; do
+            if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -f "$f.sha256" ] || [ -L "$f.sha256" ]; then
+              echo "::error::$f or $f.sha256 is not a regular file"
+              exit 1
+            fi
+            if [ "$(wc -l < "$f.sha256")" -ne 1 ]; then
+              echo "::error::$f.sha256 must contain exactly one line"
+              exit 1
+            fi
+            line="$(cat -- "$f.sha256")"
+            if ! [[ "$line" =~ ^[0-9a-f]{64}\ \ (.+)$ ]] || [ "${BASH_REMATCH[1]}" != "$f" ]; then
+              echo "::error::$f.sha256 is not a single '<sha256>  $f' line"
+              exit 1
+            fi
+            sha256sum --strict -c -- "$f.sha256"
+          done
+          mapfile -t sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          for f in "${sorted[@]}"; do
+            cat -- "$f.sha256"
+          done > SHA256SUMS
+          if [ "$(wc -l < SHA256SUMS)" -ne 3 ]; then
+            echo "::error::SHA256SUMS must contain exactly 3 lines"
+            exit 1
+          fi
+          sha256sum --strict -c -- SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "dist/patchseal-*.tar.gz"
+
+  publish:
+    name: Publish draft GitHub release
+    needs: [build, attest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The `release` environment must be configured with required reviewers, so a
+    # human approves before any release object is created.
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: patchseal-*
+          path: dist
+          merge-multiple: true
+
+      # Keep this step identical to the verification step of the `attest` job.
+      - name: Verify artifact set and checksums
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.-]*$ ]]; then
+            echo "::error::unexpected tag name"
+            exit 1
+          fi
+          expected=()
+          for target in x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            expected+=("patchseal-${TAG}-${target}.tar.gz")
+          done
+          # The artifact set must be exactly the 3 tarballs plus their 3 checksum files.
+          want="$(for f in "${expected[@]}"; do printf '%s\n%s.sha256\n' "$f" "$f"; done | LC_ALL=C sort)"
+          have="$(for f in *; do printf '%s\n' "$f"; done | LC_ALL=C sort)"
+          if [ "$have" != "$want" ]; then
+            ls -la
+            echo "::error::artifact set does not match the expected release files"
+            exit 1
+          fi
+          for f in "${expected[@]}"; do
+            if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -f "$f.sha256" ] || [ -L "$f.sha256" ]; then
+              echo "::error::$f or $f.sha256 is not a regular file"
+              exit 1
+            fi
+            if [ "$(wc -l < "$f.sha256")" -ne 1 ]; then
+              echo "::error::$f.sha256 must contain exactly one line"
+              exit 1
+            fi
+            line="$(cat -- "$f.sha256")"
+            if ! [[ "$line" =~ ^[0-9a-f]{64}\ \ (.+)$ ]] || [ "${BASH_REMATCH[1]}" != "$f" ]; then
+              echo "::error::$f.sha256 is not a single '<sha256>  $f' line"
+              exit 1
+            fi
+            sha256sum --strict -c -- "$f.sha256"
+          done
+          mapfile -t sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          for f in "${sorted[@]}"; do
+            cat -- "$f.sha256"
+          done > SHA256SUMS
+          if [ "$(wc -l < SHA256SUMS)" -ne 3 ]; then
+            echo "::error::SHA256SUMS must contain exactly 3 lines"
+            exit 1
+          fi
+          sha256sum --strict -c -- SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Keep only tarballs and SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for f in *.tar.gz.sha256; do
+            rm -f -- "$f"
+          done
+          ls -la
+
+      # Never replace assets of an existing release (draft or published) on a rerun. The
+      # releases/tags endpoint reports published releases only, so the full release list,
+      # which includes drafts for this token, is checked too. API errors fail closed.
+      - name: Refuse to overwrite an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh api --silent "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2> /dev/null; then
+            echo "error: release for tag ${TAG} already exists; refusing to overwrite assets" >&2
+            exit 1
+          fi
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq -- "$TAG" <<< "$tags"; then
+            echo "error: release for tag ${TAG} already exists; refusing to overwrite assets" >&2
+            exit 1
+          fi
+          echo "ok: no existing release for ${TAG}"
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS

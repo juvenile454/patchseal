@@ -1,0 +1,249 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: no job needs more than read access to the repository contents.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint (fmt, clippy, docs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy (workspace, all features)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: cargo clippy (patchseal-core, no default features)
+        run: cargo clippy -p patchseal-core --no-default-features --all-targets --locked -- -D warnings
+
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features --locked
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo test (all features)
+        run: cargo test --workspace --locked --all-features
+
+      - name: cargo test (doctests)
+        run: cargo test --workspace --locked --doc
+
+      - name: Example smolvm_tar_gate
+        run: cargo run -p patchseal-core --locked --example smolvm_tar_gate
+
+      - name: Active dependency graph contains no forbidden crates
+        run: |
+          set -euo pipefail
+          forbidden='^(git2|gix|syn|serde_derive|tree-sitter|globset|serde_yml) v'
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            tree="$(cargo tree --workspace --locked --all-features -e normal,build \
+              --target "$target" --prefix none --format '{p}')"
+            if printf '%s\n' "$tree" | grep -E "$forbidden"; then
+              echo "::error::forbidden crate in the active dependency graph for $target"
+              exit 1
+            fi
+            echo "ok: $target"
+          done
+
+  feature-isolation:
+    name: Feature isolation (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-default-features
+            features: ""
+          - name: dir-delta
+            features: dir-delta
+          - name: tar
+            features: tar
+          - name: apply
+            features: apply
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: features-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: clippy + test
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          set -euo pipefail
+          args=(-p patchseal-core --locked --no-default-features)
+          if [ -n "$FEATURES" ]; then
+            args+=(--features "$FEATURES")
+          fi
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
+          cargo test "${args[@]}"
+
+  msrv:
+    name: MSRV (1.88.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (1.88.0)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.88.0"
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo check (workspace, all features)
+        run: cargo check --workspace --locked --all-features
+
+      - name: cargo check (patchseal-core, no default features)
+        run: cargo check -p patchseal-core --locked --no-default-features
+
+      - name: cargo test (patchseal-core lib)
+        run: cargo test -p patchseal-core --locked --lib
+
+  fresh-resolve:
+    # Downstream users of the library do not see our Cargo.lock. Prove that a fresh
+    # crates.io resolution of the current dependency requirements still builds and passes.
+    name: Fresh dependency resolution (no lockfile)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Copy workspace without lockfile
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/fresh-resolve"
+          mkdir -p "$dest"
+          tar --exclude=./.git --exclude=./target -cf - . | tar -xf - -C "$dest"
+          rm -f "$dest/Cargo.lock"
+
+      - name: cargo check + test with fresh resolution
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fresh-resolve"
+          cargo check -p patchseal-core --all-features
+          cargo test -p patchseal-core --lib
+          echo "Resolved versions:"
+          cargo tree -p patchseal-core --all-features -e normal,build --depth 1
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # `arguments` are global cargo-deny flags placed before the subcommand:
+      # cargo-deny --all-features --locked check
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+          arguments: --all-features --locked
+          rust-version: "1.88.0"
+
+  ucd-tables:
+    name: Unicode tables (UCD 18.0.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned UCD digests and byte-identical tables
+        run: python3 scripts/gen_unicode_tables.py --check

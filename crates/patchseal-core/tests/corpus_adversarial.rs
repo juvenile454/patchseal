@@ -2855,7 +2855,7 @@ fn excluded_alias_pair(shadowed: &str) -> (WorkspacePair, patchseal_core::Baseli
 }
 
 #[test]
-fn c2_excluded_dir_case_alias_never_prunes_baseline_file_dir_delta() {
+fn excluded_dir_case_alias_never_prunes_baseline_file_dir_delta() {
     for (shadowed, excluded) in [
         ("Target", "target"),
         ("target", "target"),
@@ -2892,7 +2892,7 @@ fn c2_excluded_dir_case_alias_never_prunes_baseline_file_dir_delta() {
 }
 
 #[test]
-fn c2_excluded_dir_case_alias_never_prunes_baseline_file_tar_archive() {
+fn excluded_dir_case_alias_never_prunes_baseline_file_tar_archive() {
     for (shadowed, excluded) in [
         ("Target", "target"),
         ("target", "target"),

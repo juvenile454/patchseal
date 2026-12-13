@@ -34,7 +34,7 @@ use patchseal_core::{
 };
 
 /// Minimum number of distinct benign fixtures the corpus must contain.
-const MIN_FIXTURES: usize = 130;
+const MIN_FIXTURES: usize = 140;
 
 // ---------------------------------------------------------------------------------------------
 // Fixture model

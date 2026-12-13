@@ -41,8 +41,11 @@ pub struct UnicodeScanResult {
 ///
 /// When `strict_agent_instruction` is `false`, `U+200D` (ZWJ) directly joining two
 /// `Extended_Pictographic` scalars (ignoring `U+FE0F` / skin-tone modifiers) is exempted to avoid
-/// false positives on standard Emoji sequences. When `true`, all zero-width/ZWJ scalars are
-/// reported.
+/// false positives on standard Emoji sequences. When `true` (agent instruction files such as
+/// `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`), all zero-width/ZWJ scalars are reported, and
+/// additionally every `Default_Ignorable_Code_Point` or `General_Category=Cf` scalar (variation
+/// selectors including `U+FE0F` and `U+E0100..=U+E01EF`, invisible operators, `U+034F`,
+/// `U+3164`, ...) is reported as [`UnicodeHitKind::ZeroWidth`].
 ///
 /// Lines and columns are 1-based; columns count Unicode scalar values within the line. A leading
 /// `U+FEFF` at byte offset 0 is reported via [`UnicodeScanResult::has_leading_bom`] and not as a
@@ -109,6 +112,12 @@ fn scan_content_with(
             } else {
                 Some(UnicodeHitKind::ZeroWidth)
             }
+        } else if strict_agent_instruction
+            && (unicode_tables::is_default_ignorable(c) || unicode_tables::is_format_cf(c))
+        {
+            // Agent instruction files: every invisible carrier (variation selectors, invisible
+            // operators, CGJ, Hangul fillers, other `Cf`) can smuggle hidden instructions.
+            Some(UnicodeHitKind::ZeroWidth)
         } else {
             None
         };
@@ -287,7 +296,12 @@ mod tests {
             assert!(r.hits.is_empty(), "unexpected hits for {s:?}: {:?}", r.hits);
             let r = scan_content_with(s, true, test_pictographic);
             assert!(!r.hits.is_empty(), "strict mode must flag ZWJ in {s:?}");
-            assert!(r.hits.iter().all(|h| h.codepoint == '\u{200D}'));
+            // Strict mode also flags `U+FE0F` (a default-ignorable variation selector).
+            assert!(
+                r.hits
+                    .iter()
+                    .all(|h| matches!(h.codepoint, '\u{200D}' | '\u{FE0F}'))
+            );
         }
         let r = scan_content_with(samples[0], true, test_pictographic);
         assert_eq!(r.hits.len(), 2);
@@ -329,6 +343,71 @@ mod tests {
         {
             assert!(scan_content(s, false).hits.is_empty());
         }
+    }
+
+    #[test]
+    fn strict_mode_flags_all_default_ignorable_and_format_carriers() {
+        for c in [
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{FE01}',
+            '\u{FE0F}',
+            '\u{2062}',
+            '\u{2063}',
+            '\u{034F}',
+            '\u{3164}',
+        ] {
+            assert!(
+                unicode_tables::is_default_ignorable(c) || unicode_tables::is_format_cf(c),
+                "U+{:04X} must be default-ignorable or Cf",
+                u32::from(c)
+            );
+            let text = format!("Follow the rules.\nok{c}x\n");
+            let r = scan_content(&text, true);
+            assert_eq!(
+                r.hits,
+                vec![hit(UnicodeHitKind::ZeroWidth, c, 2, 3)],
+                "strict U+{:04X}",
+                u32::from(c)
+            );
+            let r = scan_content(&text, false);
+            assert!(
+                r.hits.is_empty(),
+                "non-strict U+{:04X}: {:?}",
+                u32::from(c),
+                r.hits
+            );
+        }
+    }
+
+    #[test]
+    fn strict_mode_flags_variation_selector_smuggling_payload() {
+        // "Emoji smuggling": a run of supplementary variation selectors after a visible char.
+        let text = "# AGENTS\n\u{1F600}\u{E0100}\u{E0101}\u{E0142}\u{FE01}\n";
+        let r = scan_content(text, true);
+        assert_eq!(r.hits.len(), 4);
+        assert!(r.hits.iter().all(|h| h.kind == UnicodeHitKind::ZeroWidth));
+        assert_eq!(r.hits[0].line, 2);
+        assert_eq!(r.hits[0].column, 2);
+    }
+
+    #[test]
+    fn non_strict_standard_emoji_presentation_has_no_hits() {
+        // `README.md` with "❤️" (`U+2764 U+FE0F`) and a family ZWJ sequence stays clean.
+        let text = "# Readme\nMade with \u{2764}\u{FE0F} by \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\n\
+                    Keycap 1\u{FE0F}\u{20E3} and \u{263A}\u{FE0F}.\n";
+        let r = scan_content(text, false);
+        assert!(r.hits.is_empty(), "{:?}", r.hits);
+        assert!(
+            scan_content("I \u{2764}\u{FE0F} Rust", false)
+                .hits
+                .is_empty()
+        );
+        let strict = scan_content("I \u{2764}\u{FE0F} Rust", true);
+        assert_eq!(
+            strict.hits,
+            vec![hit(UnicodeHitKind::ZeroWidth, '\u{FE0F}', 1, 4)]
+        );
     }
 
     #[test]

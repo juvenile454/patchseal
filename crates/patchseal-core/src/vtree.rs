@@ -8,6 +8,12 @@
 //! so case-fold collisions are detected against both earlier delta entries and live host
 //! directory listings.
 //!
+//! Because the physical plan applies all deletions before creations, the simulation also
+//! rejects deltas whose sequential meaning the plan could not preserve (intra-delta ordering:
+//! removing a path created earlier, removing a directory whose child is renamed away, or
+//! declaring a non-`MustNotExist` expectation beneath an earlier `ReplaceDir`). Missing parents
+//! created implicitly are reported per operation so the engine can plan them explicitly.
+//!
 //! All findings produced here are structural, non-approvable rejects (`Verdict::Error`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +62,14 @@ pub const RULE_RENAME_MISSING: &str = "PS-VTREE-RENAME-MISSING";
 pub const RULE_MODE_MISSING: &str = "PS-VTREE-MODE-MISSING";
 /// `ReplaceDir` expansion exceeded `limits.max_scan_entries`.
 pub const RULE_LIMIT_SCAN_ENTRIES: &str = "PS-LIM-SCAN-ENTRIES";
+/// Operation order cannot be preserved by the physical plan (deletes run before writes): a
+/// `Delete`/`Rename` source created or modified earlier in the delta, a directory `Delete` or
+/// `ReplaceDir` whose descendant was renamed away earlier, or a `ReplaceDir` over descendants
+/// created earlier in the delta.
+pub const RULE_INTRA_DELTA_ORDER: &str = "PS-VTREE-INTRA-DELTA-ORDER";
+/// A path beneath an earlier `ReplaceDir` declares an expectation other than `MustNotExist` /
+/// `Unchecked` (the replaced host subtree is removed before any child is created).
+pub const RULE_REPLACE_CHILD_EXPECTATION: &str = "PS-VTREE-REPLACE-CHILD-EXPECTATION";
 
 /// Expanded child deletion generated from a pre-order [`crate::DeltaOp::ReplaceDir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +106,11 @@ pub struct VTreeOutcome {
     pub validated_ops: Vec<Option<ValidatedOp>>,
     /// Expanded child deletions keyed by the owning `ReplaceDir` operation index.
     pub expanded_replace_dirs: BTreeMap<usize, Vec<ExpandedDelete>>,
+    /// Missing parent directories implicitly created by each operation (shallowest first);
+    /// the engine materializes them as `CreateDir { MustNotExist }` planned actions.
+    pub(crate) implicit_created_dirs: BTreeMap<usize, Vec<RelPath>>,
+    /// Whether each `ReplaceDir` target was virtually a directory immediately before the op.
+    pub(crate) replace_dir_target_was_dir: BTreeMap<usize, bool>,
 }
 
 /// Runs sequential virtual-tree simulation over `changeset` against `base` and `policy`.
@@ -226,6 +245,13 @@ struct Sim<'a> {
     list_cache: BTreeMap<String, Result<Rc<HostDir>, BaseFail>>,
     /// Fallback hardlink inventory counted from `UpsertFile` inode references.
     inode_op_counts: BTreeMap<(u64, u64), u64>,
+    /// Folded paths created or modified earlier in the delta (explicit targets and implicit
+    /// parents); never purged, so later `Delete` / `Rename` sources can be order-checked.
+    created: BTreeSet<String>,
+    /// Folded `Rename` source paths seen earlier in the delta.
+    rename_sources: BTreeSet<String>,
+    /// Folded targets of earlier `ReplaceDir` operations.
+    replace_roots: BTreeSet<String>,
     scan_entries: usize,
     outcome: VTreeOutcome,
 }
@@ -277,6 +303,9 @@ impl<'a> Sim<'a> {
             lstat_cache: BTreeMap::new(),
             list_cache: BTreeMap::new(),
             inode_op_counts,
+            created: BTreeSet::new(),
+            rename_sources: BTreeSet::new(),
+            replace_roots: BTreeSet::new(),
             scan_entries: 0,
             outcome: VTreeOutcome::default(),
         }
@@ -500,6 +529,12 @@ impl<'a> Sim<'a> {
                     }
                     self.nodes.insert(anc.fold_key().to_owned(), VNode::Dir);
                     self.record_child(&anc);
+                    self.created.insert(anc.fold_key().to_owned());
+                    self.outcome
+                        .implicit_created_dirs
+                        .entry(idx)
+                        .or_default()
+                        .push(anc);
                 }
             }
         }
@@ -642,6 +677,101 @@ impl<'a> Sim<'a> {
         self.record_child(path);
         self.touched
             .insert(path.fold_key().to_owned(), path.as_str().to_owned());
+        self.created.insert(path.fold_key().to_owned());
+    }
+
+    /// Returns the first folded entry of `set` that lies strictly beneath `path`.
+    fn first_descendant_in(set: &BTreeSet<String>, path: &RelPath) -> Option<String> {
+        let prefix = format!("{}/", path.fold_key());
+        set.range(prefix.clone()..)
+            .next()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+    }
+
+    /// Returns the folded target of an earlier `ReplaceDir` that is a proper ancestor of `path`.
+    fn replace_root_of(&self, path: &RelPath) -> Option<String> {
+        let fold = path.fold_key();
+        fold.bytes()
+            .enumerate()
+            .filter(|&(_, b)| b == b'/')
+            .map(|(i, _)| &fold[..i])
+            .find(|anc| self.replace_roots.contains(*anc))
+            .map(str::to_owned)
+    }
+
+    /// Rejects a non-`MustNotExist`/`Unchecked` expectation on a path beneath an earlier
+    /// `ReplaceDir` (its host subtree is deleted before any child is created).
+    fn check_replace_child_expectation(
+        &mut self,
+        idx: usize,
+        path: &RelPath,
+        expected: &BaseExpectation,
+    ) {
+        if matches!(
+            expected,
+            BaseExpectation::MustNotExist | BaseExpectation::Unchecked
+        ) {
+            return;
+        }
+        if let Some(root) = self.replace_root_of(path) {
+            self.structural(
+                idx,
+                RULE_REPLACE_CHILD_EXPECTATION,
+                display(path),
+                format!(
+                    "path lies beneath ReplaceDir '{}' earlier in the delta; its base \
+                     expectation must be MustNotExist (or Unchecked)",
+                    escape_raw_bytes(root.as_bytes())
+                ),
+            );
+        }
+    }
+
+    /// Rejects removing `path` when that would reorder the delta physically (deletes run before
+    /// creations and renames). Returns `false` if a finding was recorded.
+    fn check_removal_order(&mut self, idx: usize, path: &RelPath, what: &str) -> bool {
+        if self.created.contains(path.fold_key()) {
+            self.structural(
+                idx,
+                RULE_INTRA_DELTA_ORDER,
+                display(path),
+                format!(
+                    "{what} was created or modified earlier in the same delta; removals must \
+                     precede creations (deletes are applied before writes)"
+                ),
+            );
+            return false;
+        }
+        if self.rename_sources.contains(path.fold_key()) {
+            self.structural(
+                idx,
+                RULE_INTRA_DELTA_ORDER,
+                display(path),
+                format!("{what} was already renamed away earlier in the same delta"),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Rejects removing the directory `path` when a descendant was renamed away earlier in the
+    /// delta (the directory deletion would run before the rename). Returns `false` on finding.
+    fn check_no_renamed_descendant(&mut self, idx: usize, path: &RelPath) -> bool {
+        let Some(source) = Self::first_descendant_in(&self.rename_sources, path) else {
+            return true;
+        };
+        self.structural(
+            idx,
+            RULE_INTRA_DELTA_ORDER,
+            display(path),
+            format!(
+                "descendant '{}' is renamed away earlier in the same delta; removing its \
+                 directory would run before the rename",
+                escape_raw_bytes(source.as_bytes())
+            ),
+        );
+        false
     }
 
     /// Marks `path` (and its subtree) virtually absent.
@@ -737,6 +867,7 @@ impl<'a> Sim<'a> {
             } => {
                 self.check_hardlink(idx, &escape_raw_bytes(rel_path.as_bytes()), inode.as_ref());
                 let path = self.parse_path(idx, rel_path)?;
+                self.check_replace_child_expectation(idx, &path, expected);
                 self.op_upsert(idx, &path, *mode);
                 Some(Self::validated(path, expected))
             }
@@ -747,6 +878,7 @@ impl<'a> Sim<'a> {
             }
             DeltaOp::CreateDir { rel_path, expected } => {
                 let path = self.parse_path(idx, rel_path)?;
+                self.check_replace_child_expectation(idx, &path, expected);
                 self.op_create_dir(idx, &path);
                 Some(Self::validated(path, expected))
             }
@@ -814,8 +946,8 @@ impl<'a> Sim<'a> {
                 from,
                 to,
                 expected_from,
-                ..
-            } => self.op_rename(idx, from, to, expected_from),
+                expected_to,
+            } => self.op_rename(idx, from, to, expected_from, expected_to),
         }
     }
 
@@ -855,9 +987,15 @@ impl<'a> Sim<'a> {
     }
 
     fn op_delete(&mut self, idx: usize, path: &RelPath, expected: &BaseExpectation) {
+        if !self.check_removal_order(idx, path, "delete target") {
+            return;
+        }
         let Some(state) = self.resolve_existing(idx, path, false) else {
             return;
         };
+        if matches!(state, VNode::Dir) && !self.check_no_renamed_descendant(idx, path) {
+            return;
+        }
         match state {
             VNode::Absent => {
                 if *expected != BaseExpectation::Unchecked {
@@ -947,6 +1085,22 @@ impl<'a> Sim<'a> {
         if self.prepare_target(idx, path, true, false).is_none() {
             return;
         }
+        if let Some(child) = Self::first_descendant_in(&self.created, path) {
+            self.structural(
+                idx,
+                RULE_INTRA_DELTA_ORDER,
+                display(path),
+                format!(
+                    "descendant '{}' was created or modified earlier in the same delta; \
+                     ReplaceDir must precede its children",
+                    escape_raw_bytes(child.as_bytes())
+                ),
+            );
+            return;
+        }
+        if !self.check_no_renamed_descendant(idx, path) {
+            return;
+        }
         let (state, from_host) = match self.resolve(path) {
             Ok(res) => res,
             Err(fail) => {
@@ -954,6 +1108,9 @@ impl<'a> Sim<'a> {
                 return;
             }
         };
+        self.outcome
+            .replace_dir_target_was_dir
+            .insert(idx, matches!(state, VNode::Dir));
         let mut expanded: Vec<ExpandedDelete> = Vec::new();
         match &state {
             VNode::Special => {
@@ -1024,6 +1181,7 @@ impl<'a> Sim<'a> {
         self.purge_descendants(path);
         self.opaque_replaced_dirs.insert(path.fold_key().to_owned());
         self.commit_present(path, VNode::Dir);
+        self.replace_roots.insert(path.fold_key().to_owned());
         self.outcome.expanded_replace_dirs.insert(idx, expanded);
     }
 
@@ -1072,6 +1230,10 @@ impl<'a> Sim<'a> {
                     return Err(());
                 }
             };
+            // Entries already removed explicitly earlier in the delta are not deleted twice.
+            if self.removed_host.contains(child.as_str()) {
+                continue;
+            }
             match entry.kind {
                 BaseEntryKind::Dir => {
                     if self.changeset.scope.is_path_excluded(&child, true) {
@@ -1163,6 +1325,7 @@ impl<'a> Sim<'a> {
         from_raw: &RawPath,
         to_raw: &RawPath,
         expected_from: &BaseExpectation,
+        expected_to: &BaseExpectation,
     ) -> Option<ValidatedOp> {
         let from = self.parse_path(idx, from_raw);
         let to = self.parse_path(idx, to_raw);
@@ -1177,6 +1340,8 @@ impl<'a> Sim<'a> {
                     .to_owned(),
             );
         }
+        self.check_removal_order(idx, &from, "rename source");
+        self.check_replace_child_expectation(idx, &to, expected_to);
 
         // Source resolution.
         let mut source: Option<(VFile, bool)> = None;
@@ -1213,6 +1378,7 @@ impl<'a> Sim<'a> {
                 virtual_rename_content = self.materialize(idx, file);
             }
             self.mark_removed(&from);
+            self.rename_sources.insert(from.fold_key().to_owned());
         }
 
         // Destination resolution.
@@ -1583,6 +1749,12 @@ mod tests {
 
     #[test]
     fn delete_separates_duplicate_targets() {
+        // Valid pattern: remove the host entry first, then create it again.
+        let base = Mock::new(&[("a", M::File(b"0".to_vec(), 0o644))]);
+        let out = run(vec![delete("a", file_exp(b"0")), upsert("a", b"2")], &base);
+        assert!(out.errors.is_empty(), "{:?}", rules(&out));
+
+        // Create-then-delete cannot be preserved by the physical plan (deletes run first).
         let out = run(
             vec![
                 upsert("a", b"1"),
@@ -1591,7 +1763,222 @@ mod tests {
             ],
             &Mock::default(),
         );
+        assert!(has(&out, 1, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+    }
+
+    #[test]
+    fn intra_delta_order_guards() {
+        let base = Mock::new(&[
+            ("old", M::Dir),
+            ("old/a.rs", M::File(b"a".to_vec(), 0o644)),
+            ("f.txt", M::File(b"f".to_vec(), 0o644)),
+            ("run.sh", M::File(b"s".to_vec(), 0o644)),
+            ("d", M::Dir),
+            ("d/x", M::File(b"x".to_vec(), 0o644)),
+        ]);
+        let rename_op = |from: &str, to: &str, bytes: &[u8]| DeltaOp::Rename {
+            from: from.into(),
+            to: to.into(),
+            expected_from: file_exp(bytes),
+            expected_to: BaseExpectation::MustNotExist,
+        };
+
+        // Rename old/a.rs -> new/a.rs, then Delete old: DeleteDir would run before Rename.
+        let out = run(
+            vec![
+                rename_op("old/a.rs", "new/a.rs", b"a"),
+                delete("old", BaseExpectation::MustBeDir),
+            ],
+            &base,
+        );
+        assert!(has(&out, 1, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+
+        // Renamed-away path deleted again (Unchecked would plan a DeleteFile before Rename).
+        let out = run(
+            vec![
+                rename_op("f.txt", "g.txt", b"f"),
+                delete("f.txt", BaseExpectation::Unchecked),
+            ],
+            &base,
+        );
+        assert!(has(&out, 1, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+
+        // Delete of a mode-changed path, and Rename of a created/modified source.
+        let out = run(
+            vec![
+                DeltaOp::ModeChange {
+                    rel_path: "run.sh".into(),
+                    old_mode: 0o644,
+                    new_mode: 0o755,
+                    expected: file_exp(b"s"),
+                },
+                delete("run.sh", file_exp(b"s")),
+                upsert("n.txt", b"n"),
+                rename_op("n.txt", "m.txt", b"n"),
+            ],
+            &base,
+        );
+        assert!(has(&out, 1, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+        assert!(has(&out, 3, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+
+        // ReplaceDir over descendants created / renamed away earlier in the delta.
+        let out = run(
+            vec![
+                upsert("d/new.txt", b"n"),
+                DeltaOp::ReplaceDir {
+                    rel_path: "d".into(),
+                    expected: BaseExpectation::MustBeDir,
+                },
+            ],
+            &base,
+        );
+        assert!(has(&out, 1, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+        let out = run(
+            vec![
+                rename_op("d/x", "y", b"x"),
+                DeltaOp::ReplaceDir {
+                    rel_path: "d".into(),
+                    expected: BaseExpectation::MustBeDir,
+                },
+            ],
+            &base,
+        );
+        assert!(has(&out, 1, RULE_INTRA_DELTA_ORDER), "{:?}", rules(&out));
+
+        // Explicitly deleted children are not expanded a second time by ReplaceDir.
+        let out = run(
+            vec![
+                delete("d/x", file_exp(b"x")),
+                DeltaOp::ReplaceDir {
+                    rel_path: "d".into(),
+                    expected: BaseExpectation::MustBeDir,
+                },
+            ],
+            &base,
+        );
         assert!(out.errors.is_empty(), "{:?}", rules(&out));
+        assert!(out.expanded_replace_dirs[&1].is_empty());
+    }
+
+    #[test]
+    fn replace_dir_children_require_must_not_exist() {
+        let base = Mock::new(&[
+            ("pkg", M::Dir),
+            ("pkg/a.txt", M::File(b"a".to_vec(), 0o644)),
+            ("pkg/sub", M::Dir),
+            ("src.txt", M::File(b"s".to_vec(), 0o644)),
+        ]);
+        let replace = DeltaOp::ReplaceDir {
+            rel_path: "pkg".into(),
+            expected: BaseExpectation::MustBeDir,
+        };
+        let out = run(
+            vec![
+                replace.clone(),
+                DeltaOp::UpsertFile {
+                    rel_path: "pkg/a.txt".into(),
+                    mode: 0o644,
+                    content: ContentSource::InMemory(b"n".to_vec()),
+                    sha256: sha256_bytes(b"n"),
+                    expected: file_exp(b"a"),
+                    inode: None,
+                },
+                DeltaOp::CreateDir {
+                    rel_path: "pkg/sub".into(),
+                    expected: BaseExpectation::MustBeDir,
+                },
+                DeltaOp::Rename {
+                    from: "src.txt".into(),
+                    to: "pkg/moved.txt".into(),
+                    expected_from: file_exp(b"s"),
+                    expected_to: file_exp(b"old"),
+                },
+            ],
+            &base,
+        );
+        assert!(
+            has(&out, 1, RULE_REPLACE_CHILD_EXPECTATION),
+            "{:?}",
+            rules(&out)
+        );
+        assert!(
+            has(&out, 2, RULE_REPLACE_CHILD_EXPECTATION),
+            "{:?}",
+            rules(&out)
+        );
+        assert!(
+            has(&out, 3, RULE_REPLACE_CHILD_EXPECTATION),
+            "{:?}",
+            rules(&out)
+        );
+
+        let out = run(
+            vec![
+                replace,
+                upsert("pkg/a.txt", b"n"),
+                mkdir("pkg/sub"),
+                DeltaOp::UpsertFile {
+                    rel_path: "pkg/sub/u.txt".into(),
+                    mode: 0o644,
+                    content: ContentSource::InMemory(b"u".to_vec()),
+                    sha256: sha256_bytes(b"u"),
+                    expected: BaseExpectation::Unchecked,
+                    inode: None,
+                },
+            ],
+            &base,
+        );
+        assert!(out.errors.is_empty(), "{:?}", rules(&out));
+    }
+
+    #[test]
+    fn implicit_parents_and_replace_dir_pre_state_are_recorded() {
+        let base = Mock::new(&[
+            ("a", M::Dir),
+            ("pkg", M::Dir),
+            ("pkg/x", M::File(b"x".to_vec(), 0o644)),
+            ("cfg", M::File(b"c".to_vec(), 0o644)),
+            ("gone", M::Dir),
+        ]);
+        let out = run(
+            vec![
+                upsert("a/b/c/d.txt", b"1"),
+                upsert("a/b/c/e.txt", b"2"),
+                DeltaOp::ReplaceDir {
+                    rel_path: "pkg".into(),
+                    expected: BaseExpectation::MustBeDir,
+                },
+                upsert("pkg/sub/y.txt", b"y"),
+                DeltaOp::ReplaceDir {
+                    rel_path: "cfg".into(),
+                    expected: file_exp(b"c"),
+                },
+                delete("gone", BaseExpectation::MustBeDir),
+                DeltaOp::ReplaceDir {
+                    rel_path: "gone".into(),
+                    expected: BaseExpectation::MustNotExist,
+                },
+                DeltaOp::ReplaceDir {
+                    rel_path: "fresh".into(),
+                    expected: BaseExpectation::MustNotExist,
+                },
+            ],
+            &base,
+        );
+        assert!(out.errors.is_empty(), "{:?}", rules(&out));
+        let implicit: Vec<(usize, Vec<&str>)> = out
+            .implicit_created_dirs
+            .iter()
+            .map(|(i, v)| (*i, v.iter().map(RelPath::as_str).collect()))
+            .collect();
+        assert_eq!(
+            implicit,
+            vec![(0, vec!["a/b", "a/b/c"]), (3, vec!["pkg/sub"])]
+        );
+        assert_eq!(out.replace_dir_target_was_dir.get(&2), Some(&true));
+        assert_eq!(out.replace_dir_target_was_dir.get(&4), Some(&false));
+        assert_eq!(out.replace_dir_target_was_dir.get(&6), Some(&false));
+        assert_eq!(out.replace_dir_target_was_dir.get(&7), Some(&false));
     }
 
     #[test]
@@ -1844,7 +2231,8 @@ mod tests {
         assert_eq!(v.host_expectation, file_exp(b"a"));
         assert!(v.virtual_rename_content.is_none());
 
-        // Source created earlier in the delta: content captured virtually.
+        // Source created earlier in the delta: rejected, since the physical plan cannot
+        // guarantee the write lands before the rename (intra-delta ordering guard).
         let out = run(
             vec![
                 upsert("new.txt", b"fresh"),
@@ -1858,13 +2246,9 @@ mod tests {
             ],
             &base,
         );
-        assert!(out.errors.is_empty(), "{:?}", rules(&out));
+        assert_eq!(rules(&out), vec![(1, RULE_INTRA_DELTA_ORDER.to_owned())]);
         let v = out.validated_ops[1].as_ref().unwrap();
         assert_eq!(v.from_path.as_ref().map(RelPath::as_str), Some("new.txt"));
-        let (content, sha, mode) = v.virtual_rename_content.clone().unwrap();
-        assert_eq!(content, ContentSource::InMemory(b"fresh".to_vec()));
-        assert_eq!(sha, sha256_bytes(b"fresh"));
-        assert_eq!(mode, 0o644);
     }
 
     #[test]
@@ -1892,7 +2276,7 @@ mod tests {
     }
 
     #[test]
-    fn chained_rename_of_host_file_materializes_host_bytes() {
+    fn chained_rename_is_rejected_as_intra_delta_order() {
         let base = Mock::new(&[("a", M::File(b"host".to_vec(), 0o644))]);
         let out = run(
             vec![
@@ -1911,7 +2295,8 @@ mod tests {
             ],
             &base,
         );
-        assert!(out.errors.is_empty(), "{:?}", rules(&out));
+        assert_eq!(rules(&out), vec![(1, RULE_INTRA_DELTA_ORDER.to_owned())]);
+        // The rejected source content is still resolved virtually for cumulative analysis.
         let v = out.validated_ops[1].as_ref().unwrap();
         let (content, sha, _) = v.virtual_rename_content.clone().unwrap();
         assert_eq!(content, ContentSource::InMemory(b"host".to_vec()));

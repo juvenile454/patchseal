@@ -165,7 +165,8 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
   - `BidiControl`: `is_bidi_control(c)` — always flagged.
   - `UnicodeTag`: `is_unicode_tag(c)` — always flagged.
   - `ZeroWidth`: `U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+00AD`, `U+180E`, `U+206A..=U+206F`, mid-file `U+FEFF` (leading BOM at byte 0 reported via `has_leading_bom: bool`).
-  - **Emoji ZWJ exemption:** In `scan_content(text, strict_agent_instruction: bool)`, when `strict_agent_instruction == false`, a `U+200D` (ZWJ) directly joining two `Extended_Pictographic` scalars (ignoring `U+FE0F` variation selector / skin-tone modifiers `U+1F3FB..=U+1F3FF`) is exempted (0 false positives on standard Emoji sequences). When `strict_agent_instruction == true`, all zero-width/ZWJ characters are flagged (and escalate `AGENT_INSTRUCTION` files to `Verdict::Error`).
+  - **Strict `AGENT_INSTRUCTION` mode (`strict_agent_instruction == true`):** Flags ALL `BidiControl`, `UnicodeTag`, `ZeroWidth`, `is_default_ignorable(c)`, and `is_format_cf(c)` codepoints (closing variation-selector / Hangul-filler invisible carriers such as `U+E0100..=U+E01EF`, `U+FE01`, `U+3164`, `U+034F`, `U+2062..=U+2063`). Additionally, invalid UTF-8, embedded NUL bytes, or UTF-16 BOMs (`FF FE` / `FE FF`) in an `AGENT_INSTRUCTION` file are rejected with `Verdict::Error`.
+  - **Non-strict text mode (`strict_agent_instruction == false`):** A `U+200D` (ZWJ) directly joining two `Extended_Pictographic` scalars (ignoring `U+FE0F` variation selector / skin-tone modifiers `U+1F3FB..=U+1F3FF`) is exempted (0 false positives on standard Emoji sequences). For non-UTF-8 files that look like text (no NUL byte in the first 8 KiB), `engine` scans lossily via `String::from_utf8_lossy` so a single invalid byte cannot suppress Bidi/Tag detection.
 
 ### 3.5 `policy` (`src/policy/*`)
 
@@ -179,8 +180,9 @@ Matches real `smolvm-agent` output (`tar -cf - -C <directory> .`):
 - Canonical adapter operation ordering: `ReplaceDir` pre-order before children, otherwise sorted by `RelPath::as_str().as_bytes()`.
 - Physical `PlannedAction` ordering in `ApplyPlan`:
   1. Deletes (deepest children first, reverse byte order)
-  2. `CreateDir` (shallowest parents first, byte order; mode `0o755`; `MustBeDir` is verify-only)
-  3. `WriteFile`, `SetMode`, `Rename` (canonical byte order)
+  2. `CreateDir` (shallowest parents first, byte order; includes synthesized `CreateDir { MustNotExist }` actions for implicit missing parent directories; mode `0o755`; `MustBeDir` is verify-only)
+  3. `WriteFile`, `SetMode`, `Rename` (canonical/operation order)
+- Intra-delta ordering invariants enforced by `vtree`: a delta may not `Delete` or `Rename`-from a path created earlier in the same delta, may not `Delete` a directory whose child is renamed away in the same delta, and children created beneath a `ReplaceDir` must carry `MustNotExist` (or `Unchecked`).
 
 ### 3.7 `apply` (`src/apply/*`)
 

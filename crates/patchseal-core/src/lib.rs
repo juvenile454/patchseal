@@ -154,7 +154,8 @@ mod contract_tests {
         assert!(text.contains("\"schema_version\":1"));
         assert!(text.contains("\"verdict\":\"allow\""));
         assert!(text.contains("\"plan_sha256\""));
-        assert!(text.contains("\"warnings\":[]"));
+        assert!(text.contains("\"warnings\":["));
+        assert!(text.contains("two-way mode without baseline manifest"));
     }
 
     #[test]

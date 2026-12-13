@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # `release.yml` calls this workflow so the full CI runs on the exact tag commit.
+  # Inside a reusable workflow, `github.ref` is the caller's ref: `save-if` below is
+  # true for a `main` push/dispatch and false for a tag push. This only changes cache
+  # saving, not any security property.
+  workflow_call:
 
 # Least privilege: no job needs more than read access to the repository contents.
 permissions:
@@ -31,7 +36,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -42,7 +47,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -55,10 +60,30 @@ jobs:
       - name: cargo clippy (patchseal-core, no default features)
         run: cargo clippy -p patchseal-core --no-default-features --all-targets --locked -- -D warnings
 
-      - name: cargo doc
+      - name: cargo doc (workspace, all features)
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --all-features --locked
+
+      - name: cargo doc (patchseal-core, no default features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc -p patchseal-core --no-deps --no-default-features --locked
+
+      - name: Script and schema sanity
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/gen_third_party_notices.py scripts/gen_unicode_tables.py
+          shopt -s nullglob
+          schemas=(docs/schemas/*.schema.json)
+          if [ "${#schemas[@]}" -eq 0 ]; then
+            echo "::error::no JSON schemas found in docs/schemas"
+            exit 1
+          fi
+          for f in "${schemas[@]}"; do
+            python3 -m json.tool "$f" > /dev/null
+            echo "ok: $f"
+          done
 
   test:
     name: Test (${{ matrix.os }})
@@ -70,7 +95,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -80,9 +105,25 @@ jobs:
           toolchain: stable
 
       - name: Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The tar test fixtures are produced with GNU tar. macOS ships bsdtar as `tar`, so
+      # GNU tar from Homebrew is put first on PATH for the test suite.
+      - name: Install GNU tar (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          brew list --versions gnu-tar >/dev/null 2>&1 || brew install gnu-tar
+          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: GNU tar is active on PATH
+        run: |
+          set -euo pipefail
+          command -v tar
+          tar --version | head -n 1
+          tar --version | grep -Fq 'GNU tar'
 
       - name: cargo test (all features)
         run: cargo test --workspace --locked --all-features
@@ -92,6 +133,65 @@ jobs:
 
       - name: Example smolvm_tar_gate
         run: cargo run -p patchseal-core --locked --example smolvm_tar_gate
+
+      # End-to-end three-way prune on a real APFS volume with an archive produced by the
+      # native macOS bsdtar (`/usr/bin/tar`), independent of the GNU tar on PATH.
+      - name: Native bsdtar + APFS smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cargo build -p patchseal --locked
+          bin="$PWD/target/debug/patchseal"
+          test -x "$bin"
+          work="$RUNNER_TEMP/macos-bsdtar-smoke"
+          rm -rf "$work"
+          mkdir -p "$work/host" "$work/sandbox" "$work/ctrl"
+          cd "$work"
+          for d in host sandbox; do
+            printf 'v1\n' > "$d/a.txt"
+            printf 'bye\n' > "$d/old.txt"
+          done
+          "$bin" baseline --to host --out ctrl/baseline.json
+          printf 'keep me\n' > host/host_only_after_baseline.txt
+          printf 'v2\n' > sandbox/a.txt
+          rm sandbox/old.txt
+          COPYFILE_DISABLE=1 /usr/bin/tar --format ustar -cf ctrl/export.tar -C sandbox .
+          /usr/bin/tar -tvf ctrl/export.tar
+          rc=0
+          "$bin" check --tar ctrl/export.tar --to host --baseline ctrl/baseline.json \
+            --prune-missing --format json > ctrl/check.json || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            cat ctrl/check.json
+            echo "::error::patchseal check exited with $rc (expected 0)"
+            exit 1
+          fi
+          plan_sha256="$(python3 -c '
+          import json, re, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["schema_version"] == 1, report["schema_version"]
+          plan = report["plan_sha256"]
+          assert re.fullmatch(r"[0-9a-f]{64}", plan), plan
+          print(plan)
+          ' ctrl/check.json)"
+          echo "plan_sha256=$plan_sha256"
+          rc=0
+          "$bin" apply --tar ctrl/export.tar --to host --baseline ctrl/baseline.json \
+            --prune-missing --expect-plan "$plan_sha256" --format json > ctrl/apply.json || rc=$?
+          cat ctrl/apply.json
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::patchseal apply exited with $rc (expected 0)"
+            exit 1
+          fi
+          python3 -c '
+          import json, sys
+          summary = json.load(open(sys.argv[1]))
+          assert summary["schema_version"] == 1, summary["schema_version"]
+          assert summary["plan_sha256"] == sys.argv[2], summary["plan_sha256"]
+          ' ctrl/apply.json "$plan_sha256"
+          test "$(cat host/a.txt)" = "v2"
+          test ! -e host/old.txt
+          test "$(cat host/host_only_after_baseline.txt)" = "keep me"
+          echo "ok: bsdtar archive applied on APFS with three-way prune"
 
       - name: Active dependency graph contains no forbidden crates
         run: |
@@ -107,6 +207,8 @@ jobs:
             echo "ok: $target"
           done
 
+  # Together with the `--all-features` runs in `lint`, these 7 combinations cover all
+  # 8 feature combinations of patchseal-core.
   feature-isolation:
     name: Feature isolation (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -123,9 +225,15 @@ jobs:
             features: tar
           - name: apply
             features: apply
+          - name: dir-delta+tar
+            features: dir-delta,tar
+          - name: dir-delta+apply
+            features: dir-delta,apply
+          - name: tar+apply
+            features: tar,apply
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -136,12 +244,12 @@ jobs:
           components: clippy
 
       - name: Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: features-${{ matrix.name }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: clippy + test
+      - name: clippy + test + doc
         env:
           FEATURES: ${{ matrix.features }}
         run: |
@@ -152,6 +260,7 @@ jobs:
           fi
           cargo clippy "${args[@]}" --all-targets -- -D warnings
           cargo test "${args[@]}"
+          RUSTDOCFLAGS="-D warnings" cargo doc "${args[@]}" --no-deps
 
   msrv:
     name: MSRV (1.88.0)
@@ -159,7 +268,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -169,7 +278,7 @@ jobs:
           toolchain: "1.88.0"
 
       - name: Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -190,7 +299,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -222,14 +331,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # `arguments` are global cargo-deny flags placed before the subcommand:
       # cargo-deny --all-features --locked check
       - name: cargo deny check
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           arguments: --all-features --locked
@@ -241,7 +350,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

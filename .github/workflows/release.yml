@@ -33,7 +33,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -81,12 +81,26 @@ jobs:
       - name: List packaged files
         run: |
           set -euo pipefail
-          cargo package --locked -p patchseal-core --list
+          core_list="$(cargo package --locked -p patchseal-core --list)"
+          printf '%s\n' "$core_list"
+          if ! grep -Fxq 'LICENSE-UNICODE' <<< "$core_list"; then
+            echo "::error::patchseal-core package does not contain LICENSE-UNICODE"
+            exit 1
+          fi
+          echo "ok: patchseal-core package contains LICENSE-UNICODE"
           cargo package --locked -p patchseal --list --no-verify
+
+  # The full CI (all jobs of ci.yml, including macOS tests) runs on the exact commit
+  # being released. Reusable workflows need an explicit grant under `permissions: {}`.
+  ci:
+    name: Full CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: Build ${{ matrix.target }}
-    needs: verify
+    needs: [verify, ci]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     # Build jobs only read the repository. OIDC and attestation permissions live in the
@@ -96,16 +110,18 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        # Every target builds on a runner of its own architecture, so each extracted
+        # release binary is executed natively before upload.
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -139,24 +155,159 @@ jobs:
           fi
           echo "RELEASE_LABEL=$label" >> "$GITHUB_ENV"
 
+      # Builder-local paths are remapped out of the binary. CARGO_ENCODED_RUSTFLAGS takes
+      # precedence over every other Cargo rustflags source (RUSTFLAGS, build.rustflags,
+      # target.<triple>.rustflags), so these flags are the complete rustflags set.
+      # rustc applies the LAST matching --remap-path-prefix, so the rules are ordered
+      # from general to specific; raw and symlink-resolved (macOS /private/...) variants
+      # are both listed. Prebuilt official rust-std archives already use /rustc/<hash>/.
       - name: cargo build (release)
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked --target "$TARGET" -p patchseal
-
-      - name: Verify binary
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          bin="target/$TARGET/release/patchseal"
-          test -x "$bin"
-          file "$bin"
+          unset RUSTFLAGS
+          sysroot="$(rustc --print sysroot)"
+          encoded="$(REMAP_SYSROOT="$sysroot" python3 - <<'PY'
+          import os
+          import sys
+
+          home = os.environ["HOME"]
+          cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
+          pwd = os.environ.get("PWD") or os.getcwd()
+          rules = [
+              (home, "/home/builder"),
+              (cargo_home, "/cargo"),
+              (pwd, "/source"),
+              (os.environ["REMAP_SYSROOT"], "/rustc-sysroot"),
+          ]
+          flags = []
+          for src, dst in rules:
+              for variant in (src, os.path.realpath(src)):
+                  variant = variant.rstrip("/")
+                  if not variant.startswith("/") or "=" in variant or "\x1f" in variant:
+                      sys.exit(f"refusing to remap unexpected path prefix {variant!r}")
+                  flag = f"--remap-path-prefix={variant}={dst}"
+                  if flag not in flags:
+                      flags.append(flag)
+          sys.stdout.write("\x1f".join(flags))
+          PY
+          )"
+          export CARGO_ENCODED_RUSTFLAGS="$encoded"
+          echo "CARGO_ENCODED_RUSTFLAGS (one flag per line):"
+          printf '%s\n' "$CARGO_ENCODED_RUSTFLAGS" | tr '\037' '\n'
+          cargo build --release --locked --target "$TARGET" -p patchseal
+
+      # Notices are generated after the build, so every crate is already in CARGO_HOME
+      # for the generator's `--offline` cargo calls.
+      - name: Stage tarball, notices and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          name="patchseal-${RELEASE_LABEL}-${TARGET}"
+          stage="$RUNNER_TEMP/stage/$name"
+          rm -rf "$RUNNER_TEMP/stage"
+          mkdir -p "$stage" dist
+          cp "target/$TARGET/release/patchseal" "$stage/"
+          for f in README.md LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md; do
+            if [ ! -f "$f" ]; then
+              echo "::error::required release file '$f' is missing"
+              exit 1
+            fi
+            cp "$f" "$stage/"
+          done
+          python3 scripts/gen_third_party_notices.py --target "$TARGET" --out "$stage/THIRD_PARTY_NOTICES.txt"
+          # No AppleDouble `._*` files, extended attributes, ACLs or file flags in the archive.
+          tar_args=(--no-xattrs --no-acls)
+          if [ "$(uname -s)" = "Darwin" ] && ! tar --version 2>/dev/null | grep -Fq 'GNU tar'; then
+            tar_args+=(--no-mac-metadata --no-fflags)
+          fi
+          COPYFILE_DISABLE=1 tar "${tar_args[@]}" -C "$RUNNER_TEMP/stage" -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+          cat "$name.tar.gz.sha256"
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+
+      # All following checks run against the finished archive, not the build tree.
+      - name: Verify THIRD_PARTY_NOTICES.txt in the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 scripts/gen_third_party_notices.py --verify-archive "dist/$ARTIFACT_NAME.tar.gz" --target "$TARGET"
+
+      - name: Verify extracted archive (contents, platform, path leaks)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          name="$ARTIFACT_NAME"
+          archive="dist/$name.tar.gz"
+          extract="$RUNNER_TEMP/verify-extract"
+          extracted_bin="$extract/$name/patchseal"
+          expected_files=(LICENSE-APACHE LICENSE-MIT README.md THIRD_PARTY_NOTICES.txt THREAT_MODEL.md patchseal)
+
+          # 1a. Raw archive members: exactly the root directory plus the 6 regular files,
+          #     with no AppleDouble, extended attribute, ACL or file flag headers.
+          python3 - "$archive" "$name" "${expected_files[@]}" <<'PY'
+          import sys
+          import tarfile
+
+          archive, root, expected = sys.argv[1], sys.argv[2], set(sys.argv[3:])
+          meta_prefixes = ("SCHILY.xattr.", "SCHILY.acl.", "SCHILY.fflags", "LIBARCHIVE.", "RHT.security.")
+          errors, seen, root_seen = [], set(), False
+          with tarfile.open(archive, "r:gz") as tf:
+              for member in tf.getmembers():
+                  meta = sorted(k for k in member.pax_headers if k.startswith(meta_prefixes))
+                  if meta:
+                      errors.append(f"{member.name!r} carries metadata headers {meta}")
+                  name = member.name.rstrip("/")
+                  if name == root and member.isdir() and not root_seen:
+                      root_seen = True
+                      continue
+                  base = name[len(root) + 1:] if name.startswith(root + "/") else ""
+                  if base not in expected or base in seen or not member.isreg():
+                      errors.append(f"unexpected archive member {member.name!r} (type {member.type!r})")
+                      continue
+                  seen.add(base)
+          if not root_seen:
+              errors.append(f"missing root directory {root!r}")
+          for base in sorted(expected - seen):
+              errors.append(f"missing archive member {root}/{base}")
+          for error in errors:
+              print(f"::error::{error}")
+          if errors:
+              sys.exit(1)
+          print(f"ok: archive members are exactly {root}/ + {len(expected)} regular files")
+          PY
+
+          # 1b. Extracted tree: exactly the same 6 files, nothing else.
+          rm -rf "$extract"
+          mkdir -p "$extract"
+          tar -xzf "$archive" -C "$extract"
+          want="$(printf './%s\n' "$name"; for f in "${expected_files[@]}"; do printf './%s/%s\n' "$name" "$f"; done)"
+          want="$(printf '%s\n' "$want" | LC_ALL=C sort)"
+          have="$(cd "$extract" && find . -mindepth 1 -print | LC_ALL=C sort)"
+          if [ "$have" != "$want" ]; then
+            printf 'have:\n%s\nwant:\n%s\n' "$have" "$want"
+            echo "::error::extracted archive does not contain exactly the 6 expected files"
+            exit 1
+          fi
+          test -f "$extracted_bin"
+          test -x "$extracted_bin"
+          file "$extracted_bin"
+
+          # 2. Platform and linkage of the extracted binary.
           case "$TARGET" in
             *-linux-musl)
               # Capture first, so a failing readelf aborts the step instead of passing silently.
-              dyn_out="$(readelf -d "$bin")"
-              prog_out="$(readelf -l "$bin")"
+              dyn_out="$(readelf -d "$extracted_bin")"
+              prog_out="$(readelf -l "$extracted_bin")"
               if grep -Fq 'NEEDED' <<< "$dyn_out"; then
                 printf '%s\n' "$dyn_out"
                 echo "::error::musl binary has dynamic library dependencies"
@@ -168,44 +319,118 @@ jobs:
                 exit 1
               fi
               echo "ok: statically linked"
-              "$bin" --version
               ;;
             aarch64-apple-darwin)
-              test "$(lipo -archs "$bin")" = "arm64"
+              test "$(lipo -archs "$extracted_bin")" = "arm64"
+              echo "ok: arm64"
               ;;
             x86_64-apple-darwin)
-              test "$(lipo -archs "$bin")" = "x86_64"
+              test "$(lipo -archs "$extracted_bin")" = "x86_64"
+              echo "ok: x86_64"
+              ;;
+            *)
+              echo "::error::unsupported release target $TARGET"
+              exit 1
               ;;
           esac
 
-      - name: Stage tarball and checksum
-        env:
-          TARGET: ${{ matrix.target }}
+          # 3. No builder-local paths in the extracted binary (fail closed on any hit).
+          python3 - "$extracted_bin" <<'PY'
+          import os
+          import sys
+
+          path = sys.argv[1]
+          home = os.environ["HOME"]
+          cargo_home = os.environ.get("CARGO_HOME") or os.path.join(home, ".cargo")
+          pwd = os.environ.get("PWD") or os.getcwd()
+          dynamic = [
+              home, os.path.realpath(home),
+              pwd, os.path.realpath(pwd),
+              os.environ.get("GITHUB_WORKSPACE", ""),
+              cargo_home, os.path.realpath(cargo_home),
+          ]
+          static = ["/home/runner/", "/Users/runner/", "/private/var/folders/", ".cargo/registry/src/"]
+          markers = []
+          for raw in dynamic:
+              if not raw:
+                  continue
+              marker = raw.rstrip("/")
+              if len(marker) < 2:
+                  sys.exit(f"::error::refusing to scan for unsafe path marker {raw!r}")
+              markers.append(marker)
+          markers = list(dict.fromkeys(markers + static))
+          with open(path, "rb") as fh:
+              data = fh.read()
+          hits = 0
+          for marker in markers:
+              count = data.count(marker.encode())
+              if count:
+                  print(f"::error::{count} occurrence(s) of builder path marker {marker!r} in {path}")
+                  hits += count
+              else:
+                  print(f"ok: 0 occurrences of {marker!r}")
+          if hits:
+              sys.exit(1)
+          print(f"ok: no builder path markers in {path} ({len(data)} bytes)")
+          PY
+
+      - name: Native smoke test of the extracted binary
         run: |
           set -euo pipefail
-          name="patchseal-${RELEASE_LABEL}-${TARGET}"
-          stage="$RUNNER_TEMP/stage/$name"
-          mkdir -p "$stage" dist
-          cp "target/$TARGET/release/patchseal" "$stage/"
-          for f in README.md LICENSE-APACHE LICENSE-MIT THREAT_MODEL.md; do
-            if [ ! -f "$f" ]; then
-              echo "::error::required release file '$f' is missing"
-              exit 1
-            fi
-            cp "$f" "$stage/"
+          bin="$RUNNER_TEMP/verify-extract/$ARTIFACT_NAME/patchseal"
+          version="$("$bin" --version)"
+          echo "$version"
+          [[ "$version" == "patchseal "* ]]
+          work="$RUNNER_TEMP/native-smoke"
+          rm -rf "$work"
+          mkdir -p "$work/host" "$work/sandbox" "$work/ctrl"
+          cd "$work"
+          for d in host sandbox; do
+            printf 'v1\n' > "$d/a.txt"
+            printf 'bye\n' > "$d/old.txt"
           done
-          tar -C "$RUNNER_TEMP/stage" -czf "dist/$name.tar.gz" "$name"
-          cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          else
-            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          "$bin" baseline --to host --out ctrl/baseline.json
+          printf 'v2\n' > sandbox/a.txt
+          rm sandbox/old.txt
+          printf 'keep me\n' > host/host_only.txt
+          rc=0
+          "$bin" check --from sandbox --to host --baseline ctrl/baseline.json \
+            --prune-missing --format json > ctrl/check.json || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            cat ctrl/check.json
+            echo "::error::patchseal check exited with $rc (expected 0)"
+            exit 1
           fi
-          cat "$name.tar.gz.sha256"
-          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+          plan_sha256="$(python3 -c '
+          import json, re, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["schema_version"] == 1, report["schema_version"]
+          plan = report["plan_sha256"]
+          assert re.fullmatch(r"[0-9a-f]{64}", plan), plan
+          print(plan)
+          ' ctrl/check.json)"
+          echo "plan_sha256=$plan_sha256"
+          rc=0
+          "$bin" apply --from sandbox --to host --baseline ctrl/baseline.json \
+            --prune-missing --expect-plan "$plan_sha256" --format json > ctrl/apply.json || rc=$?
+          cat ctrl/apply.json
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::patchseal apply exited with $rc (expected 0)"
+            exit 1
+          fi
+          python3 -c '
+          import json, sys
+          summary = json.load(open(sys.argv[1]))
+          assert summary["schema_version"] == 1, summary["schema_version"]
+          assert summary["plan_sha256"] == sys.argv[2], summary["plan_sha256"]
+          ' ctrl/apply.json "$plan_sha256"
+          test "$(cat host/a.txt)" = "v2"
+          test ! -e host/old.txt
+          test "$(cat host/host_only.txt)" = "keep me"
+          echo "ok: extracted binary ran baseline -> check -> apply natively"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: |
@@ -220,6 +445,9 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The `release-attest` environment must be configured with required reviewers, so a
+    # human approves before any OIDC token is minted or provenance is attested.
+    environment: release-attest
     # Checkout-free: this job sees only the downloaded build artifacts, and it is the only
     # job that can request an OIDC token or write attestations.
     permissions:
@@ -228,7 +456,7 @@ jobs:
       attestations: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: patchseal-*
           path: dist
@@ -286,7 +514,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/patchseal-*.tar.gz"
 
@@ -296,14 +524,15 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The `release` environment must be configured with required reviewers, so a
-    # human approves before any release object is created.
-    environment: release
+    # The `release-publish` environment must be configured with required reviewers, so a
+    # human approves again, separately from `release-attest`, before any release object
+    # is created.
+    environment: release-publish
     permissions:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: patchseal-*
           path: dist
@@ -372,32 +601,50 @@ jobs:
 
       # Never replace assets of an existing release (draft or published) on a rerun. The
       # releases/tags endpoint reports published releases only, so the full release list,
-      # which includes drafts for this token, is checked too. API errors fail closed.
+      # which includes drafts for this token, is checked too. Transport errors abort via
+      # `set -e`; any HTTP status other than 200/404 fails closed. A narrow non-atomic
+      # window remains between this check and the release creation below; it is mitigated
+      # by the workflow `concurrency` group, `draft: true` and `overwrite_files: false`.
       - name: Refuse to overwrite an existing release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if gh api --silent "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2> /dev/null; then
-            echo "error: release for tag ${TAG} already exists; refusing to overwrite assets" >&2
-            exit 1
-          fi
+          status="$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+          case "$status" in
+            200)
+              echo "::error::release for tag ${TAG} already exists; refusing to overwrite assets"
+              exit 1
+              ;;
+            404)
+              echo "ok: no published release for ${TAG} (HTTP 404)"
+              ;;
+            *)
+              echo "::error::unexpected HTTP status ${status} from the release lookup for ${TAG}; failing closed"
+              exit 1
+              ;;
+          esac
           tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name')"
           if grep -Fxq -- "$TAG" <<< "$tags"; then
-            echo "error: release for tag ${TAG} already exists; refusing to overwrite assets" >&2
+            echo "::error::release (possibly a draft) for tag ${TAG} already exists; refusing to overwrite assets"
             exit 1
           fi
           echo "ok: no existing release for ${TAG}"
 
       - name: Create draft release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
+          overwrite_files: false
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS

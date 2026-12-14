@@ -1,132 +1,219 @@
 # patchseal
 
-Deterministic host-boundary patch gate **CLI**: inspect and safely apply what an AI coding agent
-changed in a sandbox (`git worktree`, container copy, `smolvm` tar export, microVM workspace)
-before it reaches your host workspace.
+**CLI guide** · [Overview](https://github.com/juvenile454/patchseal#readme) · [Rust](https://github.com/juvenile454/patchseal/tree/main/crates/patchseal-core) · [Security](https://github.com/juvenile454/patchseal/blob/main/THREAT_MODEL.md)
 
-MSRV `1.88` · `#![forbid(unsafe_code)]` · `Apache-2.0 OR MIT` · pure Rust, no C toolchain.
+Inspect an AI agent's changes on the host before copying them out of a sandbox. The CLI works
+with directories, Git worktrees and tar exports on Linux and macOS.
+
+## Install
+
+From the repository root with Rust 1.88 or newer:
 
 ```bash
-cargo install --locked patchseal      # from crates.io
-cargo install --locked --path crates/patchseal-cli    # from a checkout of the repository
+cargo install --locked \
+  --path crates/patchseal-cli
 ```
 
-Binary size depends on the build profile. The repository's `[profile.release]` (`opt-level = "s"`,
-thin LTO, `codegen-units = 1`, `strip = true`) produces a stripped binary of about 2.15 MiB
-(2,257,488 bytes) on `x86_64-unknown-linux-gnu` (measured with `rustc 1.96.0`). The
-published crate does not carry that workspace profile, so `cargo install patchseal` builds with
-Cargo's default release profile, which is **not stripped** and gives a noticeably larger binary.
-GitHub release archives, when published, are built from the repository profile.
+Once the crate is published, you can also use `cargo install --locked patchseal`.
+The [size comparison](https://github.com/juvenile454/patchseal/blob/main/docs/EVALUATION.md#binary-size-and-dependencies)
+explains the difference between checkout and registry builds.
 
 ## Commands
 
-```text
-patchseal baseline --to <host-dir> --out <manifest.json> [--worktree] [--include-gitignored] [--policy <file>] [--format text|json]
-patchseal check    (--from <sandbox-dir> | --tar <archive.tar|->) --to <host-dir> [--baseline <manifest.json>] [--prune-missing] [--worktree] [--include-gitignored] [--policy <file>] [--format text|json]
-patchseal apply    (same inputs as check) [--expect-plan <hex64>] [--approve <hex64>]... [--approve-file <json>] [--approve-semantic] [--allow-two-way-overwrite] [--dry-run]
-```
+| Command | Purpose |
+| --- | --- |
+| `baseline` | Capture the trusted starting state, before the agent makes edits. |
+| `check` | Inspect a directory (`--from`) or archive (`--tar`) without changing the host. |
+| `apply` | Re-evaluate the input and apply the plan if its preconditions and approvals hold. |
 
-| Exit | Meaning |
-|---:|---|
-| `0` | Allow / success |
-| `1` | Semantic review required |
-| `2` | Quarantine (explicit per-operation approval required) |
-| `3` | Error (see below) |
+Use `--format json` with `check` to see **every** operation, including allowed writes and deletes.
+Text output summarizes the plan and lists flagged operations. `apply --dry-run` verifies
+preconditions but only reports counters, not paths.
 
-Exit `3` does **not** always mean "nothing was written". It covers four classes:
+**Keep control files on the host.** The policy, baseline and approval file must be outside
+`--from`. Keep the baseline (including `baseline --out`) and `--approve-file` outside `--to` too.
+Use the same policy and transfer scope for all three commands. A baseline scope mismatch is an error.
 
-1. **Pre-apply errors** (non-approvable verdict, bad input or control files, `--expect-plan`
-   mismatch, unknown `--approve` pin, pre-apply base drift, I/O failure before the first mutation):
-   the host is untouched.
-2. **`Phase2Failed`**: an I/O error or live re-verification drift during phase 2. It may also fail
-   before the first mutation (`restored_count: 0`). The error reports the rollback status,
-   `succeeded` or `partial_failure`; on `partial_failure` the remaining transaction directory is
-   named for manual inspection and its backup files may have been partially cleaned up.
-3. **`CleanupFailed`**: phase 2 completed (the host may have been modified as planned) but removing
-   the transaction directory failed (cleanup may have partially removed temporary or backup files);
-   inspect the reported `txn_dir_to_inspect` manually before retrying.
-4. **`stdout` write errors after the mutation**, from `apply` or `baseline --out`: the writes already
-   landed, and `stdout` may be empty or truncated. Inspect `stderr` before retrying.
+**Use a baseline for every real apply.** The sandbox should start from the exact host state it
+records. If a file has changed on both sides and the edits disagree, the gate refuses to overwrite
+it. Without a baseline there is no session drift protection:
 
-The host root identity `(st_dev, st_ino)` is sealed in memory inside the `ApplyPlan` and re-verified
-under the root lock; it is not hashed into `plan_sha256`.
+- New files and directories can be created.
+- Deletes and renames are always refused (`BaselineRequired`).
+- Overwriting an existing file or changing its mode is refused by default, even for `Allow`.
+  The explicit override requires `--allow-two-way-overwrite` **and** a plan digest. A real apply
+  then warns on `stderr`. The override cannot be set in an approval file.
 
-`stdout` carries only the structured report/summary; diagnostics go to `stderr`. JSON output
-(`--format json`) carries `"schema_version": 1` on every document, including the `apply` summary;
-the schemas are published as `docs/schemas/*.schema.json` in the repository.
+## Git worktree
 
-## Quickstart
+**A worktree is a review aid, not an isolation boundary.** Run the agent in a container or
+microVM. A local agent with your permissions can still access the host and network.
 
-> **Warning: prefer a three-way `--baseline` for every real `apply`.** The baseline records the state
-> the agent started from, so host-side changes made meanwhile are detected as conflicts instead of
-> being overwritten. Without `--baseline` the sync is *two-way* with no session drift protection:
-> deletions and renames are always refused (`BaselineRequired`); overwriting an existing file or
-> changing its mode is refused by default and needs `--allow-two-way-overwrite --expect-plan
-> <plan_sha256>` (or `expect_plan_sha256` in `--approve-file`), with a `stderr` warning on a real
-> apply; purely new files can still be created.
-
-```bash
-CTRL="$(mktemp -d)"                                   # control files stay outside both trees
-git worktree add ../myproject-agent -b agent/task     # review workflow only, NOT an isolation sandbox
-patchseal baseline --to . --out "$CTRL/baseline.json" --worktree
-
-# ... the agent works in ../myproject-agent (run it in a real container or microVM) ...
-
-patchseal check --from ../myproject-agent --to . --baseline "$CTRL/baseline.json" --worktree
-patchseal apply --from ../myproject-agent --to . --baseline "$CTRL/baseline.json" --worktree \
-    --expect-plan <plan_sha256> [--approve <op_digest> ...]
-```
-
-`smolvm` / tar workflow (a separate flow with its own baseline, captured **without** `--worktree`;
-reusing a `--worktree` baseline fails with `transfer scope mismatch`, exit `3`):
+From a clean checkout of your project, with the CLI installed:
 
 ```bash
 CTRL="$(mktemp -d)"
-patchseal baseline --to ~/code/myproject --out "$CTRL/baseline.json"
-
-# Save the export to a file outside --to and --from. Use GNU tar, or on macOS
-# `COPYFILE_DISABLE=1 tar --format ustar ...` (bsdtar) so the archive matches the accepted profile.
-tar --exclude=./.git -cf "$CTRL/sandbox.tar" -C <sandbox-workspace> .
-patchseal check --tar "$CTRL/sandbox.tar" --to ~/code/myproject \
-    --baseline "$CTRL/baseline.json" --prune-missing
-patchseal apply --tar "$CTRL/sandbox.tar" --to ~/code/myproject \
-    --baseline "$CTRL/baseline.json" --prune-missing --expect-plan <plan_sha256> [--approve <op_digest> ...]
+git worktree add ../myproject-agent -b agent/task
+patchseal baseline --to . --out "$CTRL/base.json" --worktree
 ```
 
-> **Warning: `--prune-missing` deletes every in-scope host path that is recorded in the baseline but
-> missing from the sandbox export.** `.gitignore` is never consulted: host-only ignored files outside
-> the six default excluded directories (`.direnv`, `.venv`, `__pycache__`, `node_modules`, `target`,
-> `venv`) are in scope and are deleted if they were in the baseline and are absent from the sandbox.
-> Host files created *after* the baseline are not in it and are preserved. Seed the sandbox from a
-> full in-scope copy of the host. `apply --tar -` reads stdin and needs the exact same bytes as
-> `check`, so prefer a saved file.
->
-> **Preview deletions with `patchseal check --format json`** and exactly the same input and scope
-> flags: it lists every path, including `Allow` writes and deletes. `apply --dry-run` is not a
-> per-path preview; it checks preconditions and reports counters only. A directory scan (`--from`) can
-> also emit deletes without `--prune-missing` when a path changes type (for example file to directory).
+Let the agent work on `../myproject-agent`, then review the result from the original directory:
 
-Rules worth knowing:
+```bash
+patchseal check --from ../myproject-agent --to . \
+  --baseline "$CTRL/base.json" --worktree --format json
+```
 
-- Pass `--worktree` and `--include-gitignored` consistently to `baseline`, `check`, and `apply`; the transfer scope is part of the baseline and mismatches are rejected. `--worktree` ignores (skips, never transfers) a verified top-level `.git` worktree pointer file (`gitdir: …`).
-- `--policy`, `--baseline`, and `--approve-file` are rejected if they live inside `--from`; `--baseline`, `baseline --out`, and `--approve-file` are also rejected inside `--to`.
-- Approvals follow one matrix. `Allow` (exit `0`): none needed (`--expect-plan` optional; under two-way mode, modifying existing files still needs `--baseline`, or `--allow-two-way-overwrite --expect-plan`). `SemanticReview` (exit `1`): `--approve-semantic` plus a plan digest (`--expect-plan` or `--approve-file`), or `--approve <op_digest>` plus a plan digest, or a host `[[approved_pins]]` entry. `Quarantine` (exit `2`): `--approve <op_digest>` (or `--approve-file`) plus a plan digest for each quarantined operation, or a host `[[approved_pins]]` entry. `Error` (exit `3`): never approvable, no plan.
-- `--approve` and `--approve-semantic` always require a plan digest. `apply` re-reads and re-evaluates the inputs itself, so without `--expect-plan` the drift protection only covers that single `apply` run, not the time since a separate `check`. Pass `--expect-plan` to apply exactly what you reviewed.
-- Host `[[approved_pins]]` are bound to an `op_digest`, not to `plan_sha256`: they stay valid across changing plans and unrelated sibling files, do not change `check`'s exit code (only `apply` accepts them), and are revoked by removing them from `.patchseal.toml`, which also invalidates earlier plans.
-- Malformed *input or control data* (tar, paths, policy, baseline, `--approve-file`) is exit `3` and never approvable. An unparseable supported project manifest (`package.json`, `Cargo.toml`, ...) is exit `2` (`Quarantine`), approvable but never `Allow`.
-- Without `--baseline`, `check` is a read-only two-way inspection: deletions and renames are refused (`BaselineRequired`).
-- Text output prints a summary plus every flagged (non-`Allow`) operation with its `op_digest`; use `--format json` to inspect every operation, including `Allow` writes and deletions.
+Set `PLAN` to the `plan_sha256` you reviewed. For an `Allow` verdict:
 
-An optional host-owned `.patchseal.toml` in the `--to` directory (or `--policy <file>`) tunes limits,
-lockfile sources, extra quarantine globs, and pinned approvals; it is self-protected against edits
-from the sandbox.
+```bash
+patchseal apply --from ../myproject-agent --to . \
+  --baseline "$CTRL/base.json" --worktree --expect-plan "${PLAN:?}"
+```
 
-## Links
+For flagged paths, add the required [approvals](#approvals). Pass `--worktree` consistently:
+it skips only a verified top-level `.git` pointer file (`gitdir: …`), not arbitrary `.git` content.
+Host-only edits not present in the starting worktree can appear as conflicts or reversions.
 
-- Workspace README (full guide, evaluation table, scope boundaries): <https://github.com/juvenile454/patchseal#readme>
-- Threat model: <https://github.com/juvenile454/patchseal/blob/main/THREAT_MODEL.md>
-- Technical contract: <https://github.com/juvenile454/patchseal/blob/main/docs/CONTRACT.md>
-- Library: [`patchseal-core`](https://crates.io/crates/patchseal-core)
+## Tar and smolvm
+
+Start with a separate baseline **without** `--worktree`. Seed the sandbox from a complete
+in-scope copy of the host. Set `HOST` to the project directory and `SANDBOX` to the sandbox
+export directory. Store the archive outside both trees.
+
+```bash
+CTRL="$(mktemp -d)"
+patchseal baseline --to "${HOST:?}" --out "$CTRL/base.json"
+
+# After the agent finishes, use GNU tar to export the workspace.
+tar --exclude=./.git -cf "$CTRL/sandbox.tar" -C "${SANDBOX:?}" .
+```
+
+On macOS with bsdtar, use `COPYFILE_DISABLE=1 tar --format ustar` in place of `tar` to avoid
+AppleDouble entries and extended attributes. Exclude `.git` to avoid transferring repository
+metadata. If you already have a compatible `smolvm` export, save it as `"$CTRL/sandbox.tar"` instead.
+
+> **Warning:** `--prune-missing` requests deletion of **every in-scope baseline path missing from
+> the export**. The gate never consults `.gitignore`. Even ignored files outside the [default
+> exclusions](#host-policy) can be deleted if the sandbox lacks them. Host paths created after
+> the baseline are not pruned. Omit the flag from both commands if the export is incomplete.
+
+Preview deletions with `check --format json`. Use identical input and scope flags for `apply`.
+A directory scan (`--from`) can also propose deletions **without** pruning when a path changes
+type, for example when a directory replaces a file.
+
+```bash
+patchseal check --tar "$CTRL/sandbox.tar" --to "${HOST:?}" \
+  --baseline "$CTRL/base.json" --prune-missing --format json
+```
+
+After review, set `PLAN` to this report's `plan_sha256`. For `Allow`:
+
+```bash
+patchseal apply --tar "$CTRL/sandbox.tar" --to "${HOST:?}" \
+  --baseline "$CTRL/base.json" --prune-missing --expect-plan "${PLAN:?}"
+```
+
+`--tar -` reads standard input. Save the original export so `check` and `apply` receive the same
+bytes. The parser accepts a restricted GNU/POSIX tar profile. It rejects global PAX headers,
+hardlinks, devices, sparse files, duplicate paths and trailing garbage. A symlink fails policy
+evaluation and never produces an applicable plan.
+
+## Approvals
+
+| `check` exit | What `apply` requires |
+| --- | --- |
+| `0` · Allow | No policy approval. Pinning the plan is optional but recommended. |
+| `1` · SemanticReview | Pin the plan and use `--approve-semantic` or approve each operation. |
+| `2` · Quarantine | Pin the plan and approve **each** quarantined operation. Group approval never covers these. |
+| `3` · Error | Not approvable. Inspect the error before continuing. |
+
+**Pin the plan.** `apply` reads the inputs again. Pass `--expect-plan` with the reviewed
+`plan_sha256` to detect changes since `check`. Without that pin, drift checks cover only the
+current `apply` run. The digest binds the sync mode, transfer scope, policy, consulted manifests
+and operations. The host root identity (`st_dev`, `st_ino`) is checked under lock, not hashed into
+the plan.
+
+**Approve operations.** Repeat `--approve` with the reviewed `op_digest` of each operation.
+A mixed plan needs approval for both categories. For example, with two quarantined operations,
+add `--approve <first_op_digest> --approve <second_op_digest>` to the `apply` command that
+already contains `--expect-plan`.
+
+**Approval files.** `--approve-file` accepts `expect_plan_sha256`, `approve_semantic`,
+`approved_ops` and `pins`. Both individual and group approvals require a plan digest. The
+[technical contract](https://github.com/juvenile454/patchseal/blob/main/docs/CONTRACT.md)
+documents the full flag list and file format. Standing host pins are a separate option below.
+
+## Host policy
+
+Place `.patchseal.toml` at the root of `--to`, or point `--policy` to a trusted file. Unknown
+keys are rejected. The gate never loads policy from the sandbox and quarantines attempts to
+change the active policy.
+
+```toml
+schema_version = 1
+
+[defaults]
+include_gitignored = false      # default; never derived from an untrusted .gitignore
+
+[limits]
+max_file_bytes = 8388608        # 8 MiB instead of the 16 MiB default
+max_delta_ops  = 2000
+
+[lockfiles]
+allowed_npm_hosts     = ["registry.npmjs.org"]
+allowed_cargo_sources = ["registry+https://github.com/rust-lang/crates.io-index"]
+
+[rules]
+extra_quarantine = ["deploy/**", "infra/*.tf"]
+```
+
+By default, `node_modules`, `target`, `.venv`, `venv`, `__pycache__` and `.direnv` are out of scope.
+`--include-gitignored` or `defaults.include_gitignored` brings these directories into scope,
+including executable paths such as `node_modules/.bin`. Keep the setting consistent across commands.
+
+A standing host approval can replace a plan-specific approval for **one exact operation**:
+
+```toml
+[[approved_pins]]
+op_digest = "<64 hex characters from a reviewed operation>"
+reason = "reviewed manually"
+```
+
+This binds the operation's path, kind, pre-image and post-image, not the whole plan. The pin
+continues to work if unrelated files change. Only `apply` uses it; `check` still reports the same
+verdict. Remove it to revoke approval. Changing the policy also invalidates earlier plan digests.
+
+## Handling errors
+
+A supported manifest or build script that cannot be parsed yields `Quarantine` (exit `2`).
+Bad input or control data, such as a malformed tar, path, baseline, policy or approval file,
+yields `Error` (exit `3`). No approval can override that failure.
+
+**Exit `3` does not always mean "nothing was written".** It covers four classes; read `stderr`
+(and the JSON error object with `--format json`) before you retry:
+
+1. **Pre-apply errors** (`Verdict::Error`, bad arguments or control files, `--expect-plan` mismatch,
+   unknown `--approve` pin, pre-apply base drift, failed precondition checks, I/O errors before the
+   first mutation): the host is untouched.
+2. **`Phase2Failed`** (I/O errors, or live re-verification drift, during the mutation phase): it may
+   also fail before the first write (`restored_count: 0`). The failure message reports the rollback
+   status, `succeeded` or `partial_failure`. After `partial_failure` the remaining transaction
+   directory is named for manual inspection (backup files in it may have been partially cleaned up);
+   inspect the host and that directory manually.
+3. **`CleanupFailed`**: phase 2 completed (the host may have been modified as planned), but removing the
+   transaction directory failed; cleanup may have partially removed temporary or backup files. The error
+   reports `txn_dir_to_inspect`; inspect and remove it by hand. Do not blindly re-run `apply`.
+4. **`stdout` write errors after the mutation** (a closed pipe or full disk while printing the
+   `apply` summary, or after `baseline --out` has written its manifest): the writes already
+   landed, and `stdout` may be empty or truncated. `stderr` states what had happened; inspect it
+   before retrying.
+
+Reports and summaries go to `stdout`; diagnostics go to `stderr`. Every JSON document carries
+`"schema_version": 1`. See the [JSON schemas](https://github.com/juvenile454/patchseal/tree/main/docs/schemas)
+and [shell integration guide](https://github.com/juvenile454/patchseal/blob/main/docs/CONTRACT.md#63-safe-shell-integration).
+
+## License
 
 Licensed under either of Apache License 2.0 or MIT at your option. The `patchseal-core` library it
 depends on is `(Apache-2.0 OR MIT) AND Unicode-3.0` (embedded Unicode Character Database 18.0.0

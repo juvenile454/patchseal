@@ -1,39 +1,36 @@
 # patchseal-core
 
-Deterministic host-boundary patch gate **library**: verify untrusted workspace deltas from an AI
-coding agent sandbox against a trusted host workspace, and apply them through a sealed,
-fd-confined, two-phase transaction.
+**Rust library** · [Overview](https://github.com/juvenile454/patchseal#readme) · [CLI](https://github.com/juvenile454/patchseal/tree/main/crates/patchseal-cli) · [Security](https://github.com/juvenile454/patchseal/blob/main/THREAT_MODEL.md)
 
-MSRV `1.88` · `#![forbid(unsafe_code)]` · pure Rust, no `serde_derive` / `syn` in the active build
-graph · `(Apache-2.0 OR MIT) AND Unicode-3.0`
+Use `patchseal-core` to check a sandbox directory or tar export before applying changes to a
+host workspace. The library produces a deterministic report and, when possible, a sealed plan.
+You decide whether to apply it.
 
-If you just want the command-line tool, use the [`patchseal`](https://crates.io/crates/patchseal)
-crate instead.
+**Linux or macOS** · Rust 1.88 or later · `#![forbid(unsafe_code)]`
 
-## What it provides
+## From input to plan
 
-- **Adapters** that turn untrusted input into a canonical `ChangeSet`: `from_directory_delta`
-  (sandbox directory, including `git worktree`) and `from_tar_archive` (fail-closed GNU/POSIX tar
-  profile compatible with `smolvm`).
-- **`BaselineManifest`** and `HostFsSnapshot`: the trusted pre-session state that makes destructive
-  syncs (deletes, `--prune-missing`) three-way and conflict-aware.
-- **`evaluate`**: path/Unicode engine (UCD 18.0.0), virtual-tree simulation, four-tier policy,
-  positive `ALLOW` analyzers for `package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`,
-  `build.rs` and `pyproject.toml`. Produces a deterministic `Report` with a `Verdict`
-  (`Allow` / `SemanticReview` / `Quarantine` / `Error`).
-- **Sealed `ApplyPlan`** (`plan_sha256`, per-operation `op_digest`); it can only be constructed by
-  `evaluate`, and is absent whenever any operation is non-approvable.
-- **`ApplyRoot` + `apply`**: cooperative root lock, live-context revalidation, same-filesystem `0700`
-  backup directory, `openat2` / `renameat2(NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` (via
-  `rustix::fs::renameat_with(NOREPLACE)`) and `cap-std` on macOS, reverse-order rollback on failure.
+1. **Capture a baseline.** Record the host state in a `BaselineManifest` before the agent starts.
+2. **Read the changes.** Use the directory or tar adapter to turn the sandbox output into a `ChangeSet`.
+3. **Evaluate the patch.** Call `evaluate` to get a `Report` with a verdict and findings for the
+   proposed changes.
+4. **Review the plan.** Inspect every operation, including allowed writes and deletions. If any
+   operation is forbidden, the report has no sealed `ApplyPlan`.
+5. **Apply the reviewed changes.** `apply` locks the workspace, rechecks the host state and
+   verifies approvals before writing.
+
+See the [technical contract](https://github.com/juvenile454/patchseal/blob/main/docs/CONTRACT.md)
+for digest inputs, platform-specific filesystem guarantees and rollback behavior.
 
 ## Cargo features
 
-| Feature | Default | Enables |
-|---|:---:|---|
-| `dir-delta` | yes | `DirectoryDelta` adapter (`from_directory_delta`, `DirDeltaOptions`) |
-| `tar` | yes | `TarArchive` adapter (`from_tar_archive`, `TarDeltaOptions`) |
-| `apply` | yes | `ApplyRoot`, `apply`, `ApprovalSet` (pulls in `cap-std`) |
+All three features are enabled by default.
+
+| Feature | Enables |
+| --- | --- |
+| `dir-delta` | Directory input via `from_directory_delta` and `DirDeltaOptions` |
+| `tar` | Archive input via `from_tar_archive` and `TarDeltaOptions` |
+| `apply` | `ApplyRoot`, `apply` and `ApprovalSet` (pulls in `cap-std`) |
 
 Evaluation (`evaluate`, policy, analyzers, baselines) is always available. FD-confined host
 operations are Unix-only; elsewhere they return `GateError::UnsupportedPlatformPrimitive`
@@ -41,13 +38,26 @@ operations are Unix-only; elsewhere they return `GateError::UnsupportedPlatformP
 
 ## Usage
 
+Once published, add the crate to your project:
+
 ```toml
 [dependencies]
 patchseal-core = "0.1"
 ```
 
-The example below is a complete, host-safe flow. It uses a pre-session `BaselineManifest`
-(three-way sync) and loads the host-owned `.patchseal.toml` only when it exists:
+To try it from a checkout now, run the [tar example](https://github.com/juvenile454/patchseal/blob/main/crates/patchseal-core/examples/smolvm_tar_gate.rs)
+or build the API documentation from the repository root:
+
+```bash
+cargo run --locked \
+  -p patchseal-core \
+  --example smolvm_tar_gate
+cargo doc -p patchseal-core --all-features --open
+```
+
+The directory example below uses a pre-session `BaselineManifest` for three-way sync. It loads
+`.patchseal.toml` from the host and uses defaults only if the file is absent. A policy error
+must never silently fall back to defaults.
 
 ```rust
 use std::path::Path;
@@ -99,15 +109,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Approvals
 
-`ApprovalSet` carries the approvals for operations that are not `Allow`. The same matrix applies in
-the CLI and the library:
+For a one-time approval, set `ApprovalSet::expect_plan_sha256` to the reviewed plan digest.
+Put individual operation digests in `approved_ops`. Standing host pins are an alternative for
+those exact operations.
 
-| Verdict | Needs |
-|---|---|
-| `Allow` | No policy approval (`expect_plan_sha256` optional). Under a two-way sync, modifying existing files still needs a baseline, or `allow_two_way_overwrite` plus `expect_plan_sha256` |
-| `SemanticReview` | `expect_plan_sha256` plus `approve_semantic`, **or** `expect_plan_sha256` plus the operation's digest in `approved_ops`, **or** a host `[[approved_pins]]` entry |
-| `Quarantine` | `expect_plan_sha256` plus the digest of **each** quarantined operation in `approved_ops`, **or** a host `[[approved_pins]]` entry. `approve_semantic` never approves it |
-| `Error` | Never approvable; `report.plan()` is `None` |
+| Verdict | Required approval |
+| --- | --- |
+| `Allow` | None. The plan pin is optional. Two-way restrictions still apply. |
+| `SemanticReview` | Approve each operation or set `approve_semantic` for the group. |
+| `Quarantine` | Approve each operation. Group approval does not apply. |
+| `Error` | Not approvable. There is no plan. |
 
 Host `[[approved_pins]]` in `.patchseal.toml` are bound to one `op_digest`, not to `plan_sha256`, so they
 stay valid while the rest of the plan changes. Removing a pin from `.patchseal.toml` revokes it (and
@@ -141,17 +152,13 @@ build script (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `
 
 ## Safety notes
 
-- The gate prevents *silent* host-side code execution at the sandbox boundary. It does not replace
+- The gate checks known paths for *silent* host-side code execution at the sandbox boundary. It does not replace
   code review before you deliberately run the code, and it does not defend against a hostile
   process with the same write permissions on the target directory.
 - Control files (policy, baseline, approvals) must come from the trusted host side, never from the
   untrusted delta.
 
-## Links
-
-- Workspace README: <https://github.com/juvenile454/patchseal#readme>
-- Threat model: <https://github.com/juvenile454/patchseal/blob/main/THREAT_MODEL.md>
-- Technical contract (interfaces, invariants, limits): <https://github.com/juvenile454/patchseal/blob/main/docs/CONTRACT.md>
+## License
 
 Licensed under `(Apache-2.0 OR MIT) AND Unicode-3.0`: the code is available under either the Apache
 License 2.0 or the MIT license at your option, and the generated Unicode tables in

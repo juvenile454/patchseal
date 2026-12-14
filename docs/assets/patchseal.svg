@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="244" viewBox="0 0 1040 244" role="img" aria-labelledby="title desc">
+  <title id="title">patchseal</title>
+  <desc id="desc">A stack of patches with a check mark on the top layer.</desc>
+  <defs>
+    <linearGradient id="ink" x2="1" y2=".4">
+      <stop stop-color="#0c1424"/>
+      <stop offset="1" stop-color="#142844"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#1faea1" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#1faea1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="face" x2=".8" y2="1">
+      <stop stop-color="#b9ffdf"/>
+      <stop offset="1" stop-color="#43e3cb"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#33cbbd"/>
+      <stop offset=".5" stop-color="#168e84"/>
+      <stop offset=".5" stop-color="#0f736e"/>
+      <stop offset="1" stop-color="#22aa9f"/>
+    </linearGradient>
+    <pattern id="grid" width="88" height="44" patternUnits="userSpaceOnUse">
+      <path d="M0 0l88 44M0 44L88 0" fill="none" stroke="#88c8ff" stroke-opacity=".14"/>
+      <circle cx="44" cy="22" r="1.7" fill="#88c8ff" fill-opacity=".3"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop offset=".42" stop-color="black"/>
+      <stop offset=".76" stop-color="white"/>
+    </linearGradient>
+    <mask id="right"><rect width="1040" height="244" fill="url(#fade)"/></mask>
+    <clipPath id="frame"><rect width="1040" height="244" rx="18"/></clipPath>
+    <path id="tile" d="M-102 -6 -12 -51 Q0 -57 12 -51 L102 -6 Q114 0 102 6 L12 51 Q0 57 -12 51 L-102 6 Q-114 0 -102 -6Z"/>
+    <path id="rim" d="M-108 0v12q0 3 6 6l90 45q12 6 24 0l90-45q6-3 6-6V0Z"/>
+    <path id="a" fill-rule="evenodd" d="M0 36C0 14 14 0 32 0Q46 0 53 10V2H70V70H53V62Q46 72 32 72C14 72 0 58 0 36ZM18 36C18 48 25 56 35 56S53 48 53 36 46 16 35 16 18 24 18 36Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1040" height="244" fill="url(#ink)"/>
+    <ellipse cx="812" cy="124" rx="263" ry="188" fill="url(#glow)"/>
+    <rect width="1040" height="244" fill="url(#grid)" mask="url(#right)"/>
+    <!-- Incoming diff and outgoing trace. -->
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke="#78a3ff" stroke-width="2" d="M564 18 770 121M824 132 1096 -4M600 228 824 116" opacity=".55"/>
+      <path stroke="#6cf0d0" stroke-width="2.5" d="M674 195 812 126 962 201H1050"/>
+      <g stroke-width="4">
+        <rect x="655" y="54" width="38" height="38" rx="10" stroke="#ff9e84" stroke-width="2" fill="#362638"/>
+        <path stroke="#ffae92" d="M666 73h16"/>
+        <rect x="655" y="176" width="38" height="38" rx="10" stroke="#67edc9" stroke-width="2" fill="#0c3437"/>
+        <path stroke="#79f6cf" d="M666 195h16m-8-8v16"/>
+      </g>
+      <circle cx="962" cy="201" r="5" fill="#0c3437" stroke="#79f6cf" stroke-width="3"/>
+      <circle cx="984" cy="52" r="4" fill="#8ebaff"/>
+    </g>
+    <!-- Three separate layers, drawn back to front. -->
+    <g transform="translate(812 79)" stroke-linejoin="round">
+      <g transform="translate(0 76)" stroke="#699cf8" stroke-width="2">
+        <use href="#rim" fill="#152445"/>
+        <use href="#tile" fill="#25437a"/>
+      </g>
+      <g transform="translate(0 38)" stroke="#9dbfff" stroke-width="2">
+        <use href="#rim" fill="#2e58a2"/>
+        <use href="#tile" fill="#4876cc"/>
+      </g>
+      <use href="#rim" fill="url(#edge)" stroke="#60e6c6" stroke-width="1.5"/>
+      <use href="#tile" fill="url(#face)" stroke="#bfffea" stroke-width="2"/>
+      <path d="M-40 0 -12 15 39 -13" fill="none" stroke="#092b33" stroke-width="14" stroke-linecap="round"/>
+    </g>
+    <!-- Custom wordmark, independent of system fonts. -->
+    <g transform="translate(55 90) scale(.91)" fill="#f2f7ff">
+      <path fill-rule="evenodd" d="M0 2H17V10Q24 0 38 0C56 0 70 14 70 36S56 72 38 72Q24 72 18 63V94H0ZM17 36C17 48 24 56 35 56S52 48 52 36 45 16 35 16 17 24 17 36Z"/>
+      <use href="#a" x="77"/>
+      <path transform="translate(156)" d="M11 2V-16L29-21V2H46V17H29V45Q29 55 38 55H46V70H34Q11 70 11 47V17H0V2Z"/>
+      <path transform="translate(208)" d="M66 21 50 28Q46 16 35 16C25 16 18 24 18 36S25 56 35 56Q46 56 51 44L67 51Q58 72 35 72C15 72 0 57 0 36S15 0 35 0Q58 0 66 21Z"/>
+      <path transform="translate(284)" d="M0-22H18V10Q25 0 39 0Q65 0 65 30V70H47V33Q47 16 34 16Q18 16 18 35V70H0Z"/>
+      <g fill="#76f2cf">
+        <path transform="translate(358)" d="M56 19 41 24Q39 14 28 14Q18 14 18 20C18 32 58 24 58 50Q58 72 29 72Q4 72 0 52L16 47Q19 58 30 58Q41 58 41 51C41 40 1 47 1 21Q1 0 28 0Q51 0 56 19Z"/>
+        <path transform="translate(423)" fill-rule="evenodd" d="M68 41H18Q20 57 36 57Q47 57 53 48L67 55Q58 72 36 72C14 72 0 57 0 36S15 0 35 0Q69 0 69 36ZM18 28H51Q49 15 35 15Q22 15 18 28Z"/>
+        <use href="#a" x="499"/>
+        <path d="M583-22H601V70H583Z"/>
+      </g>
+    </g>
+  </g>
+</svg>

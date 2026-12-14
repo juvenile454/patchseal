@@ -7,14 +7,14 @@ with directories, Git worktrees and tar exports on Linux and macOS.
 
 ## Install
 
-From the repository root with Rust 1.88 or newer:
+With Rust 1.88 or newer:
 
 ```bash
-cargo install --locked \
-  --path crates/patchseal-cli
+cargo install --locked patchseal
 ```
 
-Once the crate is published, you can also use `cargo install --locked patchseal`.
+Or install from a source checkout (`cargo install --locked --path crates/patchseal-cli`), or download
+a prebuilt archive from [GitHub Releases](https://github.com/juvenile454/patchseal/releases).
 The [size comparison](https://github.com/juvenile454/patchseal/blob/main/docs/EVALUATION.md#binary-size-and-dependencies)
 explains the difference between checkout and registry builds.
 

@@ -5,10 +5,10 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-14
 
-First version of `patchseal` (`patchseal-core` library and `patchseal` CLI). The release date is stamped
-when the release is cut. Rust `1.88` MSRV, edition 2024, `#![forbid(unsafe_code)]`. Workspace and CLI
+First release of `patchseal` (`patchseal-core` library and `patchseal` CLI). Rust `1.88` MSRV,
+edition 2024, `#![forbid(unsafe_code)]`. Workspace and CLI
 are `Apache-2.0 OR MIT`; `patchseal-core` is `(Apache-2.0 OR MIT) AND Unicode-3.0` because it embeds
 generated UCD `18.0.0` tables (`LICENSE-UNICODE` ships in the `patchseal-core` package; binary release
 tarballs bundle `THIRD_PARTY_NOTICES.txt`).
@@ -96,7 +96,8 @@ Planned for post-0.1.0 (not implemented; see [`THREAT_MODEL.md`](THREAT_MODEL.md
 - Example `smolvm_tar_gate`: offline integration of the tar adapter, `evaluate`, and `apply` (clean,
   quarantined, and rejected exports, including the library approval API).
 - `scripts/replay_oss_benign.sh` to replay real git history through `patchseal baseline` and `check`.
-- Documentation: `README.md`, `THREAT_MODEL.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/CONTRACT.md`.
+- Documentation: `README.md`, `THREAT_MODEL.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/CONTRACT.md`,
+  `docs/EVALUATION.md`, plus crate guides for `patchseal` and `patchseal-core`.
 
 ### Known limitations
 

@@ -38,14 +38,14 @@ operations are Unix-only; elsewhere they return `GateError::UnsupportedPlatformP
 
 ## Usage
 
-Once published, add the crate to your project:
+Add the crate to your project:
 
 ```toml
 [dependencies]
 patchseal-core = "0.1"
 ```
 
-To try it from a checkout now, run the [tar example](https://github.com/juvenile454/patchseal/blob/main/crates/patchseal-core/examples/smolvm_tar_gate.rs)
+From a source checkout, run the [tar example](https://github.com/juvenile454/patchseal/blob/main/crates/patchseal-core/examples/smolvm_tar_gate.rs)
 or build the API documentation from the repository root:
 
 ```bash

@@ -47,7 +47,14 @@ three operations, including the allowed edit.
 
 **Linux or macOS** · Rust 1.88 or later
 
-Run from a [source checkout](https://github.com/juvenile454/patchseal). Version 0.1.0 is unreleased and not yet on crates.io.
+Install the CLI from [crates.io](https://crates.io/crates/patchseal) (or download a prebuilt
+archive from [GitHub Releases](https://github.com/juvenile454/patchseal/releases)):
+
+```bash
+cargo install --locked patchseal
+```
+
+Or try the offline [tar demo](crates/patchseal-core/examples/smolvm_tar_gate.rs) from a source checkout:
 
 ```bash
 cargo run --locked \
@@ -55,16 +62,8 @@ cargo run --locked \
   --example smolvm_tar_gate
 ```
 
-The [demo](crates/patchseal-core/examples/smolvm_tar_gate.rs) uses a temporary workspace.
-It applies a clean export, refuses an unapproved editor task and rejects a symlink without
-producing a plan. No VM or agent is needed.
-
-To install the CLI from the same checkout:
-
-```bash
-cargo install --locked \
-  --path crates/patchseal-cli
-```
+The demo uses a temporary workspace. It applies a clean export, refuses an unapproved editor task
+and rejects a symlink without producing a plan. No VM or agent is needed.
 
 ## From sandbox to host
 
